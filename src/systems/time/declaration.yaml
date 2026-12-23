@@ -1,0 +1,24 @@
+description: keeps the node's clock in step with time servers over SNTP
+path: /bin/plugins/time
+user: 1007
+capability:
+  - SYS_TIME
+judge:
+  - time
+type:
+  - time.Sync.v1.state
+  - time.Query.v1.check
+  - time.Query.v1.result
+permission:
+  - r:network
+wait:
+  # It asks a server given by name only once names resolve (src/main.rs:133).
+  - network/resolvable
+kernel:
+  - CONFIG_INET=y
+  - CONFIG_RTC_CLASS=y
+  - CONFIG_RTC_SYSTOHC=y
+  - CONFIG_UNIX=y
+# The programs it connects to over a unix socket.
+reach:
+  - state

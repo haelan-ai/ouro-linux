@@ -1,0 +1,5 @@
+description: "test program: a DNS server on 127.0.0.53 that knows one name, node.test"
+path: /bin/nameserver
+user: 1103
+capability:
+  - NET_BIND_SERVICE

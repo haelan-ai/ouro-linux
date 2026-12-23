@@ -1,0 +1,6 @@
+description: "example plugin: the smallest whole plugin, which owns a namespace with one config kind and publishes its state"
+path: /extensions/hello/bin/hello
+judge:
+  - hello
+type:
+  - hello.Greeting.v1.state

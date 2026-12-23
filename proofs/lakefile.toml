@@ -1,0 +1,222 @@
+# SPDX-License-Identifier: MPL-2.0
+
+name = "proofs"
+leanOptions = { warningAsError = true }
+defaultTargets = [
+  "Architecture",
+  "ArchitectureCases",
+  "Admission",
+  "AdmissionCases",
+  "Ring",
+  "SelfMaking",
+  "Building",
+  "Cage",
+  "Monotone",
+  "Cluster",
+  "Judging",
+  "Names",
+  "Requests",
+  "References",
+  "Telemetry",
+  "Addresses",
+  "Observations",
+  "Continuity",
+  "Explicit",
+  "Split",
+  "Rollback",
+  "AddressCases",
+  "Allocation",
+  "Carrier",
+  "Composition",
+  "Purpose",
+  "Confidentiality",
+  "Definitions",
+  "Fields",
+  "FieldCases",
+  "Rates",
+  "RateCases",
+  "ContinuityCases",
+  "ExplicitCases",
+  "Foundation",
+  "Gardens",
+  "Meaning",
+  "ObservationCases",
+  "Pilot",
+  "PilotCases",
+  "Proposal",
+  "ReferenceCases",
+  "Replacement",
+  "RequestCases",
+  "Reserve",
+  "Response",
+  "Revision",
+  "RollbackCases",
+  "SplitCases",
+  "Succession",
+  "Sunflowers",
+  "TelemetryCases",
+  "Vectors",
+  "Views",
+]
+
+[[lean_lib]]
+name = "Ring"
+
+[[lean_lib]]
+name = "Admission"
+
+[[lean_lib]]
+name = "AdmissionCases"
+
+[[lean_lib]]
+name = "SelfMaking"
+
+[[lean_lib]]
+name = "Building"
+
+[[lean_lib]]
+name = "Cage"
+
+[[lean_lib]]
+name = "Monotone"
+
+[[lean_lib]]
+name = "Cluster"
+
+[[lean_lib]]
+name = "Judging"
+
+[[lean_lib]]
+name = "Names"
+
+[[lean_lib]]
+name = "Requests"
+
+[[lean_lib]]
+name = "References"
+
+[[lean_lib]]
+name = "Telemetry"
+
+[[lean_lib]]
+name = "Addresses"
+
+[[lean_lib]]
+name = "Observations"
+
+[[lean_lib]]
+name = "Continuity"
+
+[[lean_lib]]
+name = "Explicit"
+
+[[lean_lib]]
+name = "Split"
+
+[[lean_lib]]
+name = "Rollback"
+
+[[lean_lib]]
+name = "AddressCases"
+
+[[lean_lib]]
+name = "Allocation"
+
+[[lean_lib]]
+name = "Carrier"
+
+[[lean_lib]]
+name = "Composition"
+
+[[lean_lib]]
+name = "Purpose"
+
+[[lean_lib]]
+name = "Confidentiality"
+
+[[lean_lib]]
+name = "ContinuityCases"
+
+[[lean_lib]]
+name = "ExplicitCases"
+
+[[lean_lib]]
+name = "Foundation"
+
+[[lean_lib]]
+name = "Gardens"
+
+[[lean_lib]]
+name = "Meaning"
+
+[[lean_lib]]
+name = "ObservationCases"
+
+[[lean_lib]]
+name = "Pilot"
+
+[[lean_lib]]
+name = "PilotCases"
+
+[[lean_lib]]
+name = "Proposal"
+
+[[lean_lib]]
+name = "ReferenceCases"
+
+[[lean_lib]]
+name = "Replacement"
+
+[[lean_lib]]
+name = "RequestCases"
+
+[[lean_lib]]
+name = "Reserve"
+
+[[lean_lib]]
+name = "Response"
+
+[[lean_lib]]
+name = "Revision"
+
+[[lean_lib]]
+name = "RollbackCases"
+
+[[lean_lib]]
+name = "SplitCases"
+
+[[lean_lib]]
+name = "Succession"
+
+[[lean_lib]]
+name = "Sunflowers"
+
+[[lean_lib]]
+name = "TelemetryCases"
+
+[[lean_lib]]
+name = "Vectors"
+
+[[lean_lib]]
+name = "Views"
+
+[[lean_lib]]
+name = "Definitions"
+
+[[lean_lib]]
+name = "Fields"
+
+[[lean_lib]]
+name = "FieldCases"
+
+[[lean_lib]]
+name = "Rates"
+
+[[lean_lib]]
+name = "RateCases"
+
+[[lean_lib]]
+name = "Architecture"
+
+[[lean_lib]]
+name = "ArchitectureCases"

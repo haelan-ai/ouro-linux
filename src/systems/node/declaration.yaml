@@ -1,0 +1,22 @@
+description: "the node as a whole: its programs and whether they run, its reboot and shutdown, its practice mark, and every condition rolled up into node/ready"
+path: /bin/plugins/node
+user: 1011
+capability:
+  - KILL
+judge:
+  - node
+type:
+  - node.Program.v1.state
+  - node.System.v1.state
+  - node.Reboot.v1.action
+  - node.Reboot.v1.result
+  - node.Shutdown.v1.action
+  - node.Shutdown.v1.result
+permission:
+  - r
+kernel:
+  - CONFIG_INOTIFY_USER=y
+  - CONFIG_UNIX=y
+# The programs it connects to over a unix socket.
+reach:
+  - state

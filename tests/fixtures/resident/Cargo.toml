@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "resident"
+description = "Test program the fixture extension carries: init starts it from the extension's launch file, as its own user from init's table, and it stays running."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "resident"
+test = false
+bench = false

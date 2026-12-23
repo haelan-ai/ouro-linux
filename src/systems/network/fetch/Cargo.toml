@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "fetch"
+description = "HTTP/1.0 GETs over TLS or plain TCP, following redirects: a file read as it comes, or what each step of a fetch found."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+# rustls on aws-lc-rs, as the API's TLS, and Mozilla's root certificates to
+# know public sites by (approved 2026-12-12 for model fetches, and
+# 2026-12-18 for the network's fetch check).
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+webpki-roots = "1"

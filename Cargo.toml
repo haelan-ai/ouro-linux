@@ -1,0 +1,140 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[workspace]
+resolver = "3"
+members = [
+    # The vocabulary and the connection to portable Ouro.
+    "src/contract",
+
+    # What the machine supplies to programs.
+    "src/machine",
+    "src/machine/linux/drivers",
+    "src/machine/linux/syscall",
+    "src/machine/security/attest",
+    "src/machine/security/efi",
+    "src/machine/security/pki",
+    "src/machine/security/plugin",
+    "src/machine/security/release",
+    "src/machine/security/tpm",
+    "src/machine/storage/disk",
+    "src/machine/storage/layout",
+    "src/machine/terminal/screen",
+    "src/machine/terminal/view",
+    "src/machine/terminal/wizard",
+
+    # Starting, installing and selecting an image.
+    "src/boot/init",
+    "src/boot/install",
+    "src/boot/slots",
+    "src/boot/stub",
+
+    # Services with authority over the running node.
+    "src/node/cluster/carrier",
+    "src/node/cluster/chunks",
+    "src/node/cluster/holdings",
+    "src/node/cluster/members",
+    "src/node/console",
+    "src/node/loader",
+    "src/node/tee",
+    "src/node/trust",
+
+    # Serving records and admitting changes.
+    "src/state/api",
+    "src/state/config",
+    "src/state/controller",
+    "src/state/envelope",
+    "src/state/harness",
+    "src/state/journal",
+    "src/state/service",
+    "src/state/store",
+    "src/state/yaml",
+
+    # Programs that observe and regulate the machine.
+    "src/systems",
+    "src/systems/checks",
+    "src/systems/kernel",
+    "src/systems/kernel/pstore",
+    "src/systems/network",
+    "src/systems/network/dhcp",
+    "src/systems/network/fetch",
+    "src/systems/network/mdns",
+    "src/systems/network/ntp",
+    "src/systems/node",
+    "src/systems/storage/devices",
+    "src/systems/storage/gpt",
+    "src/systems/storage/luks",
+    "src/systems/storage/verity",
+    "src/systems/storage/volumes",
+    "src/systems/time",
+
+    # Model execution and its accelerator extension.
+    "src/inference",
+    "src/inference/cuda/gpu",
+    "src/inference/lib/cuda",
+    "src/inference/lib/gguf",
+    "src/inference/lib/grammar",
+    "src/inference/lib/models",
+    "src/inference/lib/offload",
+    "src/inference/lib/tokenizer",
+    "src/inference/lib/transformer",
+    "src/inference/service",
+
+    # Managing a node from another computer.
+    "src/host",
+    "src/host/client",
+    "src/host/erofs",
+
+    # Examples for developers.
+    "examples",
+    "examples/plugins/facts",
+    "examples/plugins/hello",
+    "examples/plugins/lookup",
+
+    # The test bench and its fixtures.
+    "tests/fixtures/churn",
+    "tests/fixtures/client",
+    "tests/fixtures/crash",
+    "tests/fixtures/duty",
+    "tests/fixtures/fence",
+    "tests/fixtures/holdout",
+    "tests/fixtures/mirror",
+    "tests/fixtures/nameserver",
+    "tests/fixtures/orphans",
+    "tests/fixtures/reach",
+    "tests/fixtures/reboot",
+    "tests/fixtures/recovery",
+    "tests/fixtures/resident",
+    "tests/fixtures/timeserver",
+    "tests/fixtures/unseal",
+    "tests/lab",
+
+    # Building and checking the distribution.
+    "tools/xtask",
+]
+# Plain `cargo build` builds xtask alone: most members build only for the
+# machine's target, and xtask builds them.
+default-members = ["tools/xtask"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+publish = false
+license = "MPL-2.0"
+repository = "https://github.com/haelan-ai/ouro-linux"
+
+# Panics abort instead of unwinding: smaller programs, and nothing here
+# recovers from a panic.
+[profile.dev]
+panic = "abort"
+
+# The transformer runs a model in tests and in xtask's check of the node;
+# unoptimized, that takes seconds instead of milliseconds.
+[profile.dev.package.transformer]
+opt-level = 3
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+codegen-units = 1
+lto = true
+strip = true

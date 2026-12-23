@@ -1,0 +1,15 @@
+description: "test program for the store: creates, updates and watches a record over stored's socket"
+path: /bin/client
+user: 1105
+type:
+  - fixture.Note.v1
+  - fixture.Input.v1
+unguarded:
+  - /run/node/unguarded/client
+permission:
+  - w
+  - r
+# The programs it connects to over a unix socket.
+reach:
+  - state
+  - trust

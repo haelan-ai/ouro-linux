@@ -1,0 +1,10 @@
+description: "test program: fetches the recovery phrase over the store, as the console does, to check it's handed out once"
+path: /bin/recovery
+args:
+  - fetch
+user: 1001
+type:
+  - fixture.Phrase.v1
+# The programs it connects to over a unix socket.
+reach:
+  - state

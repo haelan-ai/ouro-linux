@@ -1,0 +1,15 @@
+# Qwen3 30B A3B, a mixture of 128 experts of which 8 work per token,
+# quantized to Q4_K_M as GGUF by Qwen themselves:
+# https://huggingface.co/Qwen/Qwen3-30B-A3B-GGUF at commit
+# e4d4bafdfb96a411a163846265362aceb0b9c63a, 18556685824 bytes: for a
+# node with the memory, such as the DGX Spark, not the Jetson.
+# License: Apache 2.0, https://huggingface.co/Qwen/Qwen3-30B-A3B/blob/main/LICENSE
+api:
+  namespace: inference
+  kind: Model
+  version: v1
+  facet: configuration
+spec:
+  name: qwen3-30b-a3b
+  sha256: 0d003f6662faee786ed5da3e31b29c978de5ae5d275c8794c606a7f3c01aa8f5
+  url: https://huggingface.co/Qwen/Qwen3-30B-A3B-GGUF/resolve/e4d4bafdfb96a411a163846265362aceb0b9c63a/Qwen3-30B-A3B-Q4_K_M.gguf

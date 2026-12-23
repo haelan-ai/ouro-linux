@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "dhcp"
+description = "DHCP for IPv4: the client's messages and the server's replies, as bytes."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false

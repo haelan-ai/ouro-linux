@@ -1,0 +1,12 @@
+description: "test program for the reach fence: the same user as reach, reaching it, with KILL, so no signal scope: it connects, signals, and connects again after reach binds anew"
+path: /bin/reach
+args:
+  - signaler
+user: 1112
+capability:
+  - KILL
+memory: 64MiB
+cpu: 0.5
+# The programs it connects to over a unix socket.
+reach:
+  - reach

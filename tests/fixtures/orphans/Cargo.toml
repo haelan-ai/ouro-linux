@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "orphans"
+description = "Test program for init: starts children and exits first, so PID 1 inherits them."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "orphans"
+test = false
+bench = false
+
+[dependencies]
+config = { path = "../../../src/state/config" }
+store = { path = "../../../src/state/store" }

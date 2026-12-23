@@ -1,0 +1,7 @@
+# Reboot the node, once. Needs the power permission.
+api:
+  namespace: node
+  kind: Reboot
+  version: v1
+  facet: action
+spec:

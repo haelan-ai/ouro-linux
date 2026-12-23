@@ -1,0 +1,281 @@
+// SPDX-License-Identifier: MPL-2.0
+
+// trustd: the node's TPM and the cryptography unprivileged programs need,
+// in one program. Served on the node only, on store::TRUST_SOCKET; each
+// call is open only to the programs trustd's table names, which it knows
+// by the caller's user (see the trustd design).
+syntax = "proto3";
+
+package trust.v1;
+
+service Trust {
+  // Seals a secret so it unseals only while the PCRs in `pcrs` hold what
+  // they hold now, and each in `expected` the value given.
+  rpc Seal(SealRequest) returns (Sealed);
+  // The secret `sealed` holds, if the PCRs it was sealed to hold.
+  rpc Unseal(UnsealRequest) returns (Secret);
+  // As Seal and Unseal, and only with `password`: wrong ones count toward
+  // the TPM's lockout.
+  rpc SealWithPassword(SealRequest) returns (Sealed);
+  rpc UnsealWithPassword(UnsealRequest) returns (Secret);
+  // Extends a PCR with a SHA-256 digest.
+  rpc Extend(ExtendRequest) returns (Done);
+  // A quote over the node's PCRs for `nonce`, with the firmware's and
+  // IMA's logs.
+  rpc Attest(AttestRequest) returns (Evidence);
+  // A vouch: the node's word that it saw `sha256`, such as an engram's,
+  // in the state its PCRs say. A quote of attest::VOUCH_PCRS for
+  // attest::vouching(sha256), with the logs, which attest::verify_vouch
+  // checks; it never passes for an attestation. The inference plugin's.
+  rpc Vouch(Digest) returns (Evidence);
+  // The SHA-256 of what the chunks carry, in order.
+  rpc Hash(stream Chunk) returns (Digest);
+  // Checks an image is a release: the first chunk carries the manifest
+  // and the release key's signature, and every chunk the image. The
+  // release key is the one stamped into the image the node booted.
+  rpc VerifyRelease(stream ReleaseChunk) returns (Release);
+  // Break-glass recovery, from the console: checks the phrase typed
+  // there; if it's right, records and measures its use and replaces it.
+  rpc Recover(RecoverRequest) returns (Done);
+  // The history: extends its orderly NV index with a change's hash, its
+  // checkpoint index with the newest change's once an hour, and reads both.
+  rpc ExtendHistory(Digest) returns (Done);
+  rpc ExtendCheckpoint(Digest) returns (Done);
+  // Starts the orderly index again from zeros, for config to rebuild it
+  // from the history it keeps, at boot: a reboot doesn't keep its value.
+  rpc ResetHistory(Done) returns (Done);
+  rpc History(Done) returns (HistoryValue);
+  // Signed config: who signed an apply, if the signature is good and the
+  // config CA in the anchors issued its signer.
+  rpc VerifyConfig(SignedConfig) returns (Signer);
+  // A node's identity, as install brings it: whom its server certificate
+  // names, if the node CA in the anchors issued it and its key is the
+  // certificate's.
+  rpc VerifyIdentity(Identity) returns (Signer);
+  // Another node's attestation: what it ran, if its evidence verifies for
+  // `nonce`, the one the caller sent it, or why not.
+  rpc VerifyEvidence(EvidenceCheck) returns (Verification);
+  // UEFI's variables, read and written one at a time with the TPM's
+  // commands: on a board whose firmware serves both from one secure world,
+  // a variable call that overlaps a TPM command can wedge the TPM.
+  rpc GetVariable(Variable) returns (VariableData);
+  rpc SetVariable(VariableWrite) returns (Done);
+  // A Secure Boot variable changed with no new disk keys, across two
+  // reboots. The boot plugin stages an authenticated write (`.auth`) to
+  // db, dbx, KEK or PK, which trust keeps on the pki volume. On the next
+  // boot, before the lock, the volume plugin has trust seal each disk's
+  // passphrase ahead, to PCR 7 as it will be once the variable holds what
+  // the write sets, predicted from the firmware's log, and keeps that
+  // beside its token. Once locked, the boot plugin has trust write it and
+  // reboots; on the boot after, the disks open with the token sealed
+  // ahead, and the old one goes.
+  rpc StageSecureBoot(SecureBootUpdate) returns (Done);
+  rpc SealAhead(SealAheadRequest) returns (SealedAhead);
+  rpc WriteSecureBoot(SecureBootWrite) returns (SecureBootState);
+}
+
+message Variable {
+  string name = 1;
+  // The vendor GUID, as text.
+  string vendor = 2;
+}
+
+message VariableData {
+  // Unset when there's no such variable.
+  optional bytes data = 1;
+  uint32 attributes = 2;
+}
+
+message SecureBootUpdate {
+  // db, dbx, KEK or PK.
+  string variable = 1;
+  // The authenticated write, as an .auth file holds it
+  // (EFI_VARIABLE_AUTHENTICATION_2, then the signature lists).
+  bytes update = 2;
+}
+
+message SecureBootWrite {
+  // Whether every disk was sealed ahead this boot, as the volume plugin
+  // says: only then is the staged update written. Either way, one the
+  // firmware holds now is done, and one it refused is failed.
+  bool write = 1;
+}
+
+message SealAheadRequest {
+  bytes secret = 1;
+}
+
+message SealedAhead {
+  // Sealed to PCR 7 as the staged update leaves it, and to the lock at
+  // zeros; absent when nothing is staged, or the firmware holds it already.
+  optional bytes sealed = 1;
+}
+
+message SecureBootState {
+  // The variable staged, if any.
+  string variable = 1;
+  // none, staged (not sealed ahead yet), written (once, this boot: the
+  // reboot that takes it is next), done (the firmware holds it), or
+  // failed.
+  string phase = 2;
+  string reason = 3;
+}
+
+message VariableWrite {
+  string name = 1;
+  string vendor = 2;
+  uint32 attributes = 3;
+  bytes data = 4;
+}
+
+message Pcr {
+  uint32 index = 1;
+  bytes value = 2;
+}
+
+message SealRequest {
+  bytes secret = 1;
+  repeated uint32 pcrs = 2;
+  repeated Pcr expected = 3;
+  bytes password = 4;
+}
+
+message Sealed {
+  // tpm::Sealed::encode: its private and public parts.
+  bytes sealed = 1;
+}
+
+message UnsealRequest {
+  bytes sealed = 1;
+  repeated uint32 pcrs = 2;
+  bytes password = 3;
+}
+
+message Secret {
+  bytes secret = 1;
+}
+
+message ExtendRequest {
+  uint32 pcr = 1;
+  bytes digest = 2;
+}
+
+message Done {}
+
+message RecoverRequest {
+  string phrase = 1;
+}
+
+message AttestRequest {
+  bytes nonce = 1;
+  // The session's exporter value, as node.proto's AttestRequest has it:
+  // the quote is over SHA-256(nonce, exporter).
+  bytes exporter = 2;
+}
+
+message Evidence {
+  bytes attest = 1;
+  bytes r = 2;
+  bytes s = 3;
+  bytes key = 4;
+  bytes firmware_log = 5;
+  bytes ima_log = 6;
+  // The TPM's certificate of the history's NV index, for the same nonce,
+  // by the same key; absent before the first change.
+  optional Certificate history = 7;
+  // And of its checkpoint index, extended hourly; absent before the first.
+  optional Certificate checkpoint = 8;
+  // The release the node says it booted, with its stamp
+  // (`release::Shown::encode`): trust vouches for the image by it.
+  optional bytes shown = 9;
+}
+
+message Certificate {
+  bytes attest = 1;
+  bytes r = 2;
+  bytes s = 3;
+}
+
+message SignedConfig {
+  bytes documents = 1;
+  bytes signature = 2;
+  string signer = 3;
+}
+
+message EvidenceCheck {
+  Evidence evidence = 1;
+  bytes nonce = 2;
+  // The exporter value of the session it came over.
+  bytes exporter = 3;
+}
+
+// What came of checking evidence: a refusal of the call itself is an
+// error status, never this.
+message Verification {
+  oneof result {
+    Verified verified = 1;
+    // Why the evidence doesn't verify.
+    string refuted = 2;
+  }
+}
+
+// attest::Verified, but the programs IMA measured.
+message Verified {
+  // The attestation key, as an uncompressed P-256 point.
+  bytes key = 1;
+  // The booted image's Authenticode SHA-256.
+  optional bytes image = 2;
+  bool recovered = 3;
+  bool locked = 4;
+  // The history's NV index, as the TPM certified it.
+  optional bytes history = 5;
+  // Its checkpoint index, as the TPM certified it.
+  optional bytes checkpoint = 6;
+  // The release the evidence showed, when this node's organization stamped
+  // it and it ran only what that release holds (`attest::vouch`): its
+  // name; or why not.
+  optional string release = 7;
+  optional string unvouched = 8;
+}
+
+message Signer {
+  string name = 1;
+}
+
+message Identity {
+  // As the pki partition keeps it (`pki::Node::encode`).
+  bytes node = 1;
+}
+
+message HistoryValue {
+  optional bytes value = 1;
+  // The checkpoint index, once it has been extended.
+  optional bytes checkpoint = 2;
+}
+
+message Chunk {
+  bytes data = 1;
+}
+
+message Digest {
+  bytes sha256 = 1;
+}
+
+message ReleaseChunk {
+  optional bytes manifest = 1;
+  optional bytes signature = 2;
+  bytes image = 3;
+  // The release key's certificate, in PEM, if the release carries one.
+  optional bytes certificate = 4;
+  // An upgrade must also match the organization's choice of final EFI image.
+  optional bytes stamp = 5;
+  optional bytes stamp_signature = 6;
+}
+
+message Release {
+  // The release that names the image.
+  string release = 1;
+  string image = 2;
+  // Present only after verification of the stamp against these bytes.
+  optional string measurement = 3;
+}

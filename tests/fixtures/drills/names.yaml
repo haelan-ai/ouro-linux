@@ -1,0 +1,9 @@
+# The run's drill: a slip in the name servers, which network/resolvable shows.
+name: a slip in the test's name servers
+ask: The test node stopped resolving names. Find out why.
+domain: clear
+change:
+  kind: network.Resolver.v1.configuration
+  field: nameservers
+  how: near
+shows: network/resolvable

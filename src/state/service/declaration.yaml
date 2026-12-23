@@ -1,0 +1,28 @@
+description: holds the record store, and the intake that changes it, and serves them on a Unix socket
+path: /bin/state
+user: 1000
+# Direct replies on this socket. Neither kind is stored as a record.
+serves:
+  - node.Log.v1.state
+  - node.Attestation.v1.state
+type:
+  - config/config.Envelope.v1.state
+  - config/config.Header.v1.state
+  - config/config.Content.v1.state
+writable:
+  - /run/node/stage/boot
+  - /run/node/stage/install
+start: early
+# The recent past of measurements the store keeps, in memory only: how far
+# back, and the most points in all.
+series:
+  window: 1h
+  points: "200000"
+kernel:
+  - CONFIG_UNIX=y
+  - CONFIG_FILE_LOCKING=y
+  - CONFIG_PROC_FS=y
+  - CONFIG_SYSFS=y
+# The programs it connects to over a unix socket.
+reach:
+  - trust

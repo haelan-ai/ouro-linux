@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "transformer"
+description = "A Llama-family transformer on the CPU: one token in, the next token's logits out, with its weights from a GGUF file."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+gguf = { path = "../gguf" }
+
+[dev-dependencies]
+tokenizer = { path = "../tokenizer" }

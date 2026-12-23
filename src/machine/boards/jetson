@@ -1,0 +1,55 @@
+# The Jetson Orin Nano developer kit, with NVIDIA's UEFI firmware.
+#
+# Its console is the combined UART on the button header.
+# maxcpus=6: the device tree lists all twelve of Tegra234's cores, and
+# NVIDIA's firmware takes out the ones a module has fused off, which it
+# doesn't do to the tree our image carries, in place of the firmware's. The Orin Nano has six, the first six
+# in the tree's order, so the kernel starts only those.
+# pcie_aspm=off: under sustained traffic the onboard Ethernet (RTL8168h,
+# r8169) goes silent, link up and nothing logged, until the cable is pulled
+# (seen on the dev kit, 2026-12-13); PCIe power saving off is being tested
+# against it (pci=nomsi, line interrupts, didn't help, so it went).
+# cma=256M: the contiguous memory nvgpu's physically addressed buffers
+# come from (the compression bit cache among them), as Jetson Linux keeps.
+# sysctl.kernel.hung_task_timeout_secs=15: a task stuck in the kernel says where, well
+# before init gives up on the disks (60 s).
+# audit=1: the kernel's audit on, so Landlock's refusals are in the kernel's
+# log, naming the program, what it was refused and the path.
+cmdline: console=ttyTCU0 maxcpus=6 pcie_aspm=off cma=256M sysctl.kernel.hung_task_timeout_secs=15 audit=1
+# NVIDIA's own devkit tree, mainline's with NVIDIA's additions, the GPU
+# among them, a path in NVIDIA's t23x tree. The image's UEFI stub carries
+# it and hands it to the kernel, signed and measured with the kernel.
+devicetree: nv-platform/tegra234-p3768-0000+p3767-0005-nv-super.dts
+# NVIDIA's GPU driver, nvgpu, and what it stands on, as signed modules.
+modules: nvgpu
+# The onboard Ethernet chip's firmware, Realtek's RTL8168h patch, which
+# r8169 loads to work around the chip's bugs, with Realtek's license.
+firmware:
+  - path: rtl_nic/rtl8168h-2.fw
+    sha256: 0b4beab008e308f28296c13188ee23edfeff7d865e398a7ade170495c8cec7e6
+    license: LICENSE.r8169
+    license-sha256: f9689ba2640d61e7b4527ad84cbfa6a9f0ec11484e2c9f6b5500197e22c27ecd
+# CUDA and the GPU helper, for model serving on the GPU.
+extension:
+  - cuda
+# Room for both slots' images, and for the CUDA extension in either half.
+partition:
+  boot: 512MiB
+  extensions-a: 512MiB
+  extensions-b: 512MiB
+  # The config and its history, which takes the rest, roomier on a 2 TB
+  # NVMe; an install can choose another size (--state-size).
+  state: 1GiB
+# The fTPM runs in OP-TEE, which keeps its files through Linux: the dev
+# kit has no eMMC, so no RPMB. (Pending the fTPM plan.)
+tee: ree
+# IMA measures without the TPM here: with IMA_INIT_LATE_SYNC (kernel/config,
+# for the Spark) IMA waits for the fTPM and extends PCR 10 into it at every
+# program run, and those calls into OP-TEE collide with the secure world's
+# others and wedge the fTPM (seen 2026-12-14: exec stuck in
+# optee_notif_wait, upgrades that couldn't commit). Without it IMA starts
+# before the fTPM appears and runs TPM-bypass, as it always had on this
+# board: it still appraises every program, and only the TPM measurement of
+# them stops (decided by the designer, 2026-12-14).
+kconfig:
+  - CONFIG_IMA_INIT_LATE_SYNC=n

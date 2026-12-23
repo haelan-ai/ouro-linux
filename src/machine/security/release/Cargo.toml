@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "release"
+description = "Releases: the manifest the release key signs, and what an image's release hash covers."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+# A pin, as the image holds it: YAML.
+yaml = { path = "../../../state/yaml" }

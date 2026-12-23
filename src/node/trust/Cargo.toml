@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "trust"
+description = "The node's TPM and the cryptography unprivileged programs need, in one program."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "trust"
+bench = false
+
+[dependencies]
+store = { path = "../../state/store" }
+config = { path = "../../state/config" }
+controller = { path = "../../state/controller" }
+tpm = { path = "../../machine/security/tpm" }
+attest = { path = "../../machine/security/attest" }
+platform = { path = "../../machine" }
+release = { path = "../../machine/security/release" }
+pki = { path = "../../machine/security/pki" }
+plugin = { path = "../../machine/security/plugin" }
+syscall = { path = "../../machine/linux/syscall" }
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }

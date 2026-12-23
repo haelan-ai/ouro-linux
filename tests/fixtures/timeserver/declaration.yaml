@@ -1,0 +1,5 @@
+description: "test program: an SNTP server on 127.0.0.123 whose clock runs 30 seconds ahead of the machine's"
+path: /bin/timeserver
+user: 1104
+capability:
+  - NET_BIND_SERVICE

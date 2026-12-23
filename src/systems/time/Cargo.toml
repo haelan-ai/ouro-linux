@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "time"
+description = "Base-image plugin: keeps the system clock in step with time servers over SNTP."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "time"
+test = false
+bench = false
+
+[dependencies]
+checks = { path = "../checks" }
+config = { path = "../../state/config" }
+controller = { path = "../../state/controller" }
+ntp = { path = "../network/ntp" }
+store = { path = "../../state/store" }
+
+[dev-dependencies]
+harness = { path = "../../state/harness" }
+
+# The clock side builds only for the machine; the config side (the library)
+# builds anywhere, so its tests run on the host.
+[target.'cfg(target_os = "linux")'.dependencies]
+platform = { path = "../../machine", features = ["syscall"] }

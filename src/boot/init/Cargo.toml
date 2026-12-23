@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "init"
+description = "PID 1: mounts the basics, keeps its programs running, reaps every child, and shuts down cleanly on request."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# It runs only on the machine, so there is nothing to test on the host.
+[[bin]]
+name = "init"
+test = false
+bench = false
+
+[dependencies]
+disk = { path = "../../machine/storage/disk" }
+drivers = { path = "../../machine/linux/drivers" }
+syscall = { path = "../../machine/linux/syscall" }
+journal = { path = "../../state/journal" }
+tpm = { path = "../../machine/security/tpm" }
+plugin = { path = "../../machine/security/plugin" }

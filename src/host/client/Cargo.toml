@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "host"
+description = "Shared operations for managing an Ouro Linux installation"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+autobins = false
+
+[dependencies]
+protocol = { path = "../../contract" }
+config = { path = "../../state/config" }
+envelope = { path = "../../state/envelope" }
+store = { path = "../../state/store" }
+wizard = { path = "../../machine/terminal/wizard" }
+
+# Build and verify the same boot images and extension trees the node checks.
+platform = { path = "../../machine", features = ["attest", "pki", "plugin", "release"] }
+controllers = { path = "../../systems", features = ["verity"] }
+erofs = { path = "../erofs" }
+layout = { path = "../../machine/storage/layout" }
+
+# Organization credentials and release signing, including smart cards.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
+pcsc = "2.9"
+
+[dev-dependencies]
+store = { path = "../../state/store", features = ["fixtures"] }
+harness = { path = "../../state/harness" }

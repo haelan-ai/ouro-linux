@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "protocol"
+description = "The record model and its contract, built on the portable Ouro library."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+systems = { package = "ouro", version = "=0.1.0", path = "../../../ouro" }
+
+[lib]
+path = "gateway.rs"
+doctest = false
+
+# The history's proofs build only under Kani: `cargo kani -p protocol -Z stubbing`.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

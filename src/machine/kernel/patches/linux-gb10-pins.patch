@@ -1,0 +1,5864 @@
+pinctrl, i2c, spi: the GB10's MediaTek pins and buses through ACPI
+
+The GB10's MediaTek side (MT8901) as ACPI describes it: its pin controller
+and external interrupts (PINCTRL_MT8901), which the USB controllers and the
+ConnectX-7 slot use, and its I2C and SPI controllers (I2C_MT65XX,
+SPI_MT65XX), which reach the board's small devices.
+
+From NVIDIA's kernel for the Spark, NVIDIA/NV-Kernels on GitHub, branch
+26.04_linux-nvidia-7.3-next, as one patch on 7.3.8; its commits:
+
+  d48f0d0e7396 MEDIATEK: pinctrl: mediatek: Add gpio-range record in pinctrl driver
+  e69aca752cfd MEDIATEK: pinctrl: mediatek: Add acpi support
+  5a1b5e01f174 MEDIATEK: pinctrl: mt8901: Add pinctrl driver
+  3df7b9fed49d gpiolib: acpi: route acpi_dev_gpio_irq_wake_get_by() debounce through the warn-only wrapper
+  6cd23e1a1a32 i2c: mediatek: Add ACPI/MT8901 support and firmware-managed clocks
+  a8fb1e945a91 pinctrl: mt8901: Enable ACPI wake-event EINT support
+  ab090c8f21b8 pinctrl: mediatek: Add bus-hold bias and program-by-GPIO helper
+  1dc55cf575b6 spi: mt65xx: enable ACPI and power management
+  0807dd03b212 i2c: mt65xx: enable suspend and resume
+  9b37bd384920 pinctrl: mt8901: sync wake EINT event mask
+  3713ce8709c3 pinctrl: paris: no-op pinmux hooks for virtual GPIOs
+  edf261b8f73f pinctrl: mt8901: add virtual GPIOs for EINT 182-208
+  1a0566092e31 pinctrl: paris: report no debounce support for EINTs without it
+  ee965ff9a5bf i2c: mt65xx: use the ACPI declared bus speed when no clock-frequency is given
+
+diff --git a/drivers/gpio/gpiolib-acpi-core.c b/drivers/gpio/gpiolib-acpi-core.c
+index 220f0ac42..a8673d681 100644
+--- a/drivers/gpio/gpiolib-acpi-core.c
++++ b/drivers/gpio/gpiolib-acpi-core.c
+@@ -1057,10 +1057,7 @@ int acpi_dev_gpio_irq_wake_get_by(struct acpi_device *adev, const char *con_id,
+ 			if (ret < 0)
+ 				return ret;
+ 
+-			/* ACPI uses hundredths of milliseconds units */
+-			ret = gpio_set_debounce_timeout(desc, info.debounce * 10);
+-			if (ret)
+-				return ret;
++			acpi_gpio_set_debounce_timeout(desc, info.debounce);
+ 
+ 			irq_flags = acpi_dev_get_irq_type(info.triggering,
+ 							  info.polarity);
+diff --git a/drivers/gpio/gpiolib-acpi.h b/drivers/gpio/gpiolib-acpi.h
+index a90267470..e4c18cbc8 100644
+--- a/drivers/gpio/gpiolib-acpi.h
++++ b/drivers/gpio/gpiolib-acpi.h
+@@ -24,9 +24,6 @@ struct gpio_device;
+ void acpi_gpiochip_add(struct gpio_chip *chip);
+ void acpi_gpiochip_remove(struct gpio_chip *chip);
+ 
+-void acpi_gpiochip_request_interrupts(struct gpio_chip *chip);
+-void acpi_gpiochip_free_interrupts(struct gpio_chip *chip);
+-
+ struct gpio_desc *acpi_find_gpio(struct fwnode_handle *fwnode,
+ 				 const char *con_id,
+ 				 unsigned int idx,
+@@ -38,12 +35,6 @@ int acpi_gpio_count(const struct fwnode_handle *fwnode, const char *con_id);
+ static inline void acpi_gpiochip_add(struct gpio_chip *chip) { }
+ static inline void acpi_gpiochip_remove(struct gpio_chip *chip) { }
+ 
+-static inline void
+-acpi_gpiochip_request_interrupts(struct gpio_chip *chip) { }
+-
+-static inline void
+-acpi_gpiochip_free_interrupts(struct gpio_chip *chip) { }
+-
+ static inline struct gpio_desc *
+ acpi_find_gpio(struct fwnode_handle *fwnode, const char *con_id,
+ 	       unsigned int idx, enum gpiod_flags *dflags,
+diff --git a/drivers/i2c/busses/i2c-mt65xx.c b/drivers/i2c/busses/i2c-mt65xx.c
+index 307925fb7..43d106835 100644
+--- a/drivers/i2c/busses/i2c-mt65xx.c
++++ b/drivers/i2c/busses/i2c-mt65xx.c
+@@ -4,6 +4,7 @@
+  * Author: Xudong Chen <xudong.chen@mediatek.com>
+  */
+ 
++#include <linux/acpi.h>
+ #include <linux/clk.h>
+ #include <linux/completion.h>
+ #include <linux/delay.h>
+@@ -26,6 +27,7 @@
+ #include <linux/sched.h>
+ #include <linux/slab.h>
+ #include <linux/units.h>
++#include <linux/soc/mediatek/mtk-pwrap.h>
+ 
+ #define I2C_RS_TRANSFER			(1 << 4)
+ #define I2C_ARB_LOST			(1 << 3)
+@@ -270,6 +272,14 @@ struct mtk_i2c_compatible {
+ 	unsigned char ltiming_adjust: 1;
+ 	unsigned char apdma_sync: 1;
+ 	unsigned char max_dma_support;
++	/*
++	 * Parent clock rate to use when the platform does not expose a
++	 * Linux clock provider for the I2C source clock (e.g. firmware-
++	 * managed clocks under ACPI). Left zero on SoCs whose firmware
++	 * exposes clocks through the clk framework; in that case the
++	 * driver continues to call clk_get_rate() on a mandatory clock.
++	 */
++	unsigned int default_parent_rate;
+ };
+ 
+ struct mtk_i2c_ac_timing {
+@@ -295,6 +305,11 @@ struct mtk_i2c {
+ 	void __iomem *base;		/* i2c base addr */
+ 	void __iomem *pdmabase;		/* dma base address*/
+ 	struct clk_bulk_data clocks[I2C_MT65XX_CLK_MAX]; /* clocks for i2c */
++#ifdef CONFIG_ACPI
++	void *pwrap_ctrl;
++	bool power_state;
++#endif
++	bool system_suspended;
+ 	bool have_pmic;			/* can use i2c pins from PMIC */
+ 	bool use_push_pull;		/* IO config push-pull mode */
+ 
+@@ -523,6 +538,26 @@ static const struct mtk_i2c_compatible mt8192_compat = {
+ 	.max_dma_support = 36,
+ };
+ 
++static const struct mtk_i2c_compatible mt8901_compat = {
++	.regs = mt_i2c_regs_v3,
++	.pmic_i2c = 0,
++	.dcm = 0,
++	.auto_restart = 1,
++	.aux_len_reg = 1,
++	.timing_adjust = 1,
++	.dma_sync = 0,
++	.ltiming_adjust = 1,
++	.apdma_sync = 1,
++	.max_dma_support = 40,
++	/*
++	 * MT8901 I2C on firmware-managed platforms: the IP is clocked off
++	 * a 124.8 MHz parent that is not exposed via clk_get_rate(). This
++	 * value mirrors the rate the SoC input clock is programmed to by
++	 * the boot loader.
++	 */
++	.default_parent_rate = 124800000,
++};
++
+ static const struct of_device_id mtk_i2c_of_match[] = {
+ 	{ .compatible = "mediatek,mt2712-i2c", .data = &mt2712_compat },
+ 	{ .compatible = "mediatek,mt6577-i2c", .data = &mt6577_compat },
+@@ -540,6 +575,14 @@ static const struct of_device_id mtk_i2c_of_match[] = {
+ };
+ MODULE_DEVICE_TABLE(of, mtk_i2c_of_match);
+ 
++#ifdef CONFIG_ACPI
++static const struct acpi_device_id mtk_i2c_acpi_match[] = {
++	{ "NVDA0200", (kernel_ulong_t)&mt8901_compat },
++	{ }
++};
++MODULE_DEVICE_TABLE(acpi, mtk_i2c_acpi_match);
++#endif
++
+ static u16 mtk_i2c_readw(struct mtk_i2c *i2c, enum I2C_REGS_OFFSET reg)
+ {
+ 	return readw(i2c->base + i2c->dev_comp->regs[reg]);
+@@ -1358,35 +1401,134 @@ static const struct i2c_algorithm mtk_i2c_algorithm = {
+ 	.functionality = mtk_i2c_functionality,
+ };
+ 
+-static int mtk_i2c_parse_dt(struct device_node *np, struct mtk_i2c *i2c)
++static int mtk_i2c_parse_fw(struct mtk_i2c *i2c)
+ {
+ 	int ret;
+ 
+-	ret = of_property_read_u32(np, "clock-frequency", &i2c->speed_hz);
+-	if (ret < 0)
+-		i2c->speed_hz = I2C_MAX_STANDARD_MODE_FREQ;
++	ret = device_property_read_u32(i2c->dev, "clock-frequency",
++				       &i2c->speed_hz);
++	if (ret < 0) {
++		/* ACPI declares the speed in the peripherals' I2cSerialBus resources */
++		i2c->speed_hz = i2c_acpi_find_bus_speed(i2c->dev);
++		if (!i2c->speed_hz)
++			i2c->speed_hz = I2C_MAX_STANDARD_MODE_FREQ;
++	}
+ 
+-	ret = of_property_read_u32(np, "clock-div", &i2c->clk_src_div);
+-	if (ret < 0)
+-		return ret;
++	ret = device_property_read_u32(i2c->dev, "clock-div",
++				       &i2c->clk_src_div);
++	if (ret < 0) {
++		if (has_acpi_companion(i2c->dev))
++			i2c->clk_src_div = 1;
++		else
++			return ret;
++	}
+ 
+ 	if (i2c->clk_src_div == 0)
+ 		return -EINVAL;
+ 
+-	i2c->have_pmic = of_property_read_bool(np, "mediatek,have-pmic");
+-	i2c->use_push_pull =
+-		of_property_read_bool(np, "mediatek,use-push-pull");
++	i2c->have_pmic = device_property_read_bool(i2c->dev,
++						   "mediatek,have-pmic");
++	i2c->use_push_pull = device_property_read_bool(i2c->dev,
++						       "mediatek,use-push-pull");
+ 
+ 	i2c_parse_fw_timings(i2c->dev, &i2c->timing_info, true);
+ 
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_ACPI
++static int mtk_i2c_pwrap_probe(struct platform_device *pdev,
++			       struct mtk_i2c *i2c)
++{
++	struct acpi_device *adev = ACPI_COMPANION(&pdev->dev);
++	struct acpi_buffer acpi_path = { ACPI_ALLOCATE_BUFFER, NULL };
++	acpi_status status;
++	int ret;
++
++	if (!adev)
++		return 0;
++
++	status = acpi_get_name(adev->handle, ACPI_FULL_PATHNAME, &acpi_path);
++	if (ACPI_FAILURE(status))
++		return dev_err_probe(&pdev->dev, -EINVAL,
++				"failed to get ACPI device path\n");
++
++	i2c->pwrap_ctrl = mtk_pwrap_dev_probe(acpi_path.pointer);
++	if (!i2c->pwrap_ctrl) {
++		ret = dev_err_probe(&pdev->dev, -ENODEV,
++				    "pwrap probe failed for %s\n",
++				    (char *)acpi_path.pointer);
++		goto out_free;
++	}
++
++	i2c->power_state = true;
++	dev_dbg(&pdev->dev, "pwrap probe succeeded for %s\n",
++		(char *)acpi_path.pointer);
++
++	ret = 0;
++
++out_free:
++	ACPI_FREE(acpi_path.pointer);
++	return ret;
++}
++
++static void mtk_i2c_pwrap_remove(struct mtk_i2c *i2c)
++{
++	if (!i2c->pwrap_ctrl)
++		return;
++
++	mtk_pwrap_dev_remove(i2c->pwrap_ctrl);
++	i2c->pwrap_ctrl = NULL;
++	i2c->power_state = false;
++}
++
++static int mtk_i2c_pwrap_suspend(struct mtk_i2c *i2c)
++{
++	int ret;
++
++	if (!i2c->pwrap_ctrl)
++		return 0;
++	if (!i2c->power_state)
++		return -EIO;
++
++	ret = mtk_pwrap_dev_suspend(i2c->pwrap_ctrl, 0);
++	/* A failed request leaves the hardware state ambiguous. */
++	i2c->power_state = false;
++	return ret;
++}
++
++static int mtk_i2c_pwrap_resume(struct mtk_i2c *i2c)
++{
++	int ret;
++
++	if (!i2c->pwrap_ctrl || i2c->power_state)
++		return 0;
++
++	ret = mtk_pwrap_dev_resume(i2c->pwrap_ctrl, 0);
++	if (ret)
++		return ret;
++
++	i2c->power_state = true;
++	return 0;
++}
++#else
++static int mtk_i2c_pwrap_probe(struct platform_device *pdev,
++			       struct mtk_i2c *i2c)
++{
++	return 0;
++}
++
++static void mtk_i2c_pwrap_remove(struct mtk_i2c *i2c) {}
++static int mtk_i2c_pwrap_suspend(struct mtk_i2c *i2c) { return 0; }
++static int mtk_i2c_pwrap_resume(struct mtk_i2c *i2c) { return 0; }
++#endif
++
+ static int mtk_i2c_probe(struct platform_device *pdev)
+ {
+ 	int ret = 0;
+ 	struct mtk_i2c *i2c;
+ 	int i, irq, speed_clk;
++	unsigned int parent_rate;
+ 
+ 	i2c = devm_kzalloc(&pdev->dev, sizeof(*i2c), GFP_KERNEL);
+ 	if (!i2c)
+@@ -1406,10 +1548,12 @@ static int mtk_i2c_probe(struct platform_device *pdev)
+ 
+ 	init_completion(&i2c->msg_complete);
+ 
+-	i2c->dev_comp = of_device_get_match_data(&pdev->dev);
+-	i2c->adap.dev.of_node = pdev->dev.of_node;
++	i2c->dev_comp = device_get_match_data(&pdev->dev);
++	if (!i2c->dev_comp)
++		return -ENODEV;
+ 	i2c->dev = &pdev->dev;
+ 	i2c->adap.dev.parent = &pdev->dev;
++	device_set_node(&i2c->adap.dev, dev_fwnode(&pdev->dev));
+ 	i2c->adap.owner = THIS_MODULE;
+ 	i2c->adap.algo = &mtk_i2c_algorithm;
+ 	i2c->adap.quirks = i2c->dev_comp->quirks;
+@@ -1423,7 +1567,7 @@ static int mtk_i2c_probe(struct platform_device *pdev)
+ 			return PTR_ERR(i2c->adap.bus_regulator);
+ 	}
+ 
+-	ret = mtk_i2c_parse_dt(pdev->dev.of_node, i2c);
++	ret = mtk_i2c_parse_fw(i2c);
+ 	if (ret)
+ 		return -EINVAL;
+ 
+@@ -1434,14 +1578,33 @@ static int mtk_i2c_probe(struct platform_device *pdev)
+ 	for (i = 0; i < I2C_MT65XX_CLK_MAX; i++)
+ 		i2c->clocks[i].id = i2c_mt65xx_clk_ids[i];
+ 
+-	/* Get clocks one by one, some may be optional */
+-	i2c->clocks[I2C_MT65XX_CLK_MAIN].clk = devm_clk_get(&pdev->dev, "main");
++	/*
++	 * On DT-described platforms the "main" and "dma" clocks are
++	 * mandatory and probe must fail loudly if they are missing or
++	 * misconfigured. On platforms where firmware manages the I2C
++	 * clocks and does not expose them via the clk framework (the
++	 * ACPI case), there is no Linux clock provider to query; in
++	 * that case fall through to devm_clk_get_optional() and rely
++	 * on the per-compat default_parent_rate below to drive
++	 * mtk_i2c_set_speed().
++	 */
++	if (has_acpi_companion(&pdev->dev)) {
++		i2c->clocks[I2C_MT65XX_CLK_MAIN].clk =
++			devm_clk_get_optional(&pdev->dev, "main");
++		i2c->clocks[I2C_MT65XX_CLK_DMA].clk =
++			devm_clk_get_optional(&pdev->dev, "dma");
++	} else {
++		i2c->clocks[I2C_MT65XX_CLK_MAIN].clk =
++			devm_clk_get(&pdev->dev, "main");
++		i2c->clocks[I2C_MT65XX_CLK_DMA].clk =
++			devm_clk_get(&pdev->dev, "dma");
++	}
++
+ 	if (IS_ERR(i2c->clocks[I2C_MT65XX_CLK_MAIN].clk)) {
+ 		dev_err(&pdev->dev, "cannot get main clock\n");
+ 		return PTR_ERR(i2c->clocks[I2C_MT65XX_CLK_MAIN].clk);
+ 	}
+ 
+-	i2c->clocks[I2C_MT65XX_CLK_DMA].clk = devm_clk_get(&pdev->dev, "dma");
+ 	if (IS_ERR(i2c->clocks[I2C_MT65XX_CLK_DMA].clk)) {
+ 		dev_err(&pdev->dev, "cannot get dma clock\n");
+ 		return PTR_ERR(i2c->clocks[I2C_MT65XX_CLK_DMA].clk);
+@@ -1469,7 +1632,10 @@ static int mtk_i2c_probe(struct platform_device *pdev)
+ 
+ 	strscpy(i2c->adap.name, I2C_DRV_NAME, sizeof(i2c->adap.name));
+ 
+-	mtk_i2c_set_speed(i2c, clk_get_rate(i2c->clocks[speed_clk].clk));
++	parent_rate = i2c->clocks[speed_clk].clk
++		    ? clk_get_rate(i2c->clocks[speed_clk].clk)
++		    : i2c->dev_comp->default_parent_rate;
++	mtk_i2c_set_speed(i2c, parent_rate);
+ 
+ 	if (i2c->dev_comp->max_dma_support > 32) {
+ 		ret = dma_set_mask(&pdev->dev,
+@@ -1480,10 +1646,15 @@ static int mtk_i2c_probe(struct platform_device *pdev)
+ 		}
+ 	}
+ 
++	/* Establish ACPI Power Wrap control before the first controller MMIO. */
++	ret = mtk_i2c_pwrap_probe(pdev, i2c);
++	if (ret)
++		return ret;
++
+ 	ret = clk_bulk_prepare_enable(I2C_MT65XX_CLK_MAX, i2c->clocks);
+ 	if (ret) {
+ 		dev_err(&pdev->dev, "clock enable failed!\n");
+-		return ret;
++		goto err_pwrap_remove;
+ 	}
+ 	mtk_i2c_init_hw(i2c);
+ 	clk_bulk_disable(I2C_MT65XX_CLK_MAX, i2c->clocks);
+@@ -1509,6 +1680,9 @@ static int mtk_i2c_probe(struct platform_device *pdev)
+ err_bulk_unprepare:
+ 	clk_bulk_unprepare(I2C_MT65XX_CLK_MAX, i2c->clocks);
+ 
++err_pwrap_remove:
++	mtk_i2c_pwrap_remove(i2c);
++
+ 	return ret;
+ }
+ 
+@@ -1517,16 +1691,40 @@ static void mtk_i2c_remove(struct platform_device *pdev)
+ 	struct mtk_i2c *i2c = platform_get_drvdata(pdev);
+ 
+ 	i2c_del_adapter(&i2c->adap);
+-
+ 	clk_bulk_unprepare(I2C_MT65XX_CLK_MAX, i2c->clocks);
++	mtk_i2c_pwrap_remove(i2c);
+ }
+ 
++static int mtk_i2c_resume_noirq(struct device *dev);
++
+ static int mtk_i2c_suspend_noirq(struct device *dev)
+ {
++	int ret, rollback_ret;
+ 	struct mtk_i2c *i2c = dev_get_drvdata(dev);
+ 
++	/* Recover an unresolved prior resume before starting another cycle. */
++	if (i2c->system_suspended) {
++		ret = mtk_i2c_resume_noirq(dev);
++		if (ret) {
++			dev_err(dev, "pre-suspend recovery failed (%d)\n", ret);
++			return ret;
++		}
++	}
++
++	i2c->system_suspended = true;
+ 	i2c_mark_adapter_suspended(&i2c->adap);
++
++	ret = mtk_i2c_pwrap_suspend(i2c);
+ 	clk_bulk_unprepare(I2C_MT65XX_CLK_MAX, i2c->clocks);
++	if (ret) {
++		dev_err(dev, "pwrap suspend failed (%d)\n", ret);
++
++		rollback_ret = mtk_i2c_resume_noirq(dev);
++		if (rollback_ret)
++			dev_err(dev, "pwrap D0 rollback failed (%d)\n",
++				rollback_ret);
++		return ret;
++	}
+ 
+ 	return 0;
+ }
+@@ -1536,6 +1734,10 @@ static int mtk_i2c_resume_noirq(struct device *dev)
+ 	int ret;
+ 	struct mtk_i2c *i2c = dev_get_drvdata(dev);
+ 
++	ret = mtk_i2c_pwrap_resume(i2c);
++	if (ret)
++		return ret;
++
+ 	ret = clk_bulk_prepare_enable(I2C_MT65XX_CLK_MAX, i2c->clocks);
+ 	if (ret) {
+ 		dev_err(dev, "clock enable failed!\n");
+@@ -1547,11 +1749,32 @@ static int mtk_i2c_resume_noirq(struct device *dev)
+ 	clk_bulk_disable(I2C_MT65XX_CLK_MAX, i2c->clocks);
+ 
+ 	i2c_mark_adapter_resumed(&i2c->adap);
++	i2c->system_suspended = false;
+ 
+ 	return 0;
+ }
+ 
++static int mtk_i2c_resume(struct device *dev)
++{
++	struct mtk_i2c *i2c = dev_get_drvdata(dev);
++	int ret;
++
++	if (!i2c->system_suspended)
++		return 0;
++
++	/*
++	 * The PM core skips ->resume_noirq() when this device's
++	 * ->suspend_noirq() failed.  Retry D0 before allowing transfers.
++	 */
++	ret = mtk_i2c_resume_noirq(dev);
++	if (ret)
++		dev_err(dev, "pwrap resume recovery failed (%d)\n", ret);
++
++	return ret;
++}
++
+ static const struct dev_pm_ops mtk_i2c_pm = {
++	SYSTEM_SLEEP_PM_OPS(NULL, mtk_i2c_resume)
+ 	NOIRQ_SYSTEM_SLEEP_PM_OPS(mtk_i2c_suspend_noirq,
+ 				  mtk_i2c_resume_noirq)
+ };
+@@ -1563,6 +1786,7 @@ static struct platform_driver mtk_i2c_driver = {
+ 		.name = I2C_DRV_NAME,
+ 		.pm = pm_sleep_ptr(&mtk_i2c_pm),
+ 		.of_match_table = mtk_i2c_of_match,
++		.acpi_match_table = ACPI_PTR(mtk_i2c_acpi_match),
+ 	},
+ };
+ 
+diff --git a/drivers/pinctrl/mediatek/Kconfig b/drivers/pinctrl/mediatek/Kconfig
+index 30ef3dc5d..a1b84ca43 100644
+--- a/drivers/pinctrl/mediatek/Kconfig
++++ b/drivers/pinctrl/mediatek/Kconfig
+@@ -276,6 +276,18 @@ config PINCTRL_MT8189
+           In MTK platform, we support virtual gpio and use it to
+           map specific eint which doesn't have real gpio pin.
+ 
++config PINCTRL_MT8901
++	bool "MediaTek MT8901 pin control"
++	depends on ACPI
++	depends on ARM64 || COMPILE_TEST
++	default ARM64 && ARCH_MEDIATEK
++	select PINCTRL_MTK_PARIS
++	help
++	  Say yes here to support pin controller and gpio driver
++	  on MediaTek MT8901 SoC.
++	  In MTK platform, we support virtual gpio and use it to
++	  map specific eint which doesn't have real gpio pin.
++
+ config PINCTRL_MT8192
+ 	tristate "MediaTek MT8192 pin control"
+ 	depends on OF
+diff --git a/drivers/pinctrl/mediatek/Makefile b/drivers/pinctrl/mediatek/Makefile
+index 6ee3833dc..b2d38ad29 100644
+--- a/drivers/pinctrl/mediatek/Makefile
++++ b/drivers/pinctrl/mediatek/Makefile
+@@ -43,3 +43,4 @@ obj-$(CONFIG_PINCTRL_MT8196)		+= pinctrl-mt8196.o
+ obj-$(CONFIG_PINCTRL_MT8365)		+= pinctrl-mt8365.o
+ obj-$(CONFIG_PINCTRL_MT8516)		+= pinctrl-mt8516.o
+ obj-$(CONFIG_PINCTRL_MT6397)		+= pinctrl-mt6397.o
++obj-$(CONFIG_PINCTRL_MT8901)		+= pinctrl-mt8901.o
+diff --git a/drivers/pinctrl/mediatek/mtk-eint.c b/drivers/pinctrl/mediatek/mtk-eint.c
+index 827231dc0..398d2fce5 100644
+--- a/drivers/pinctrl/mediatek/mtk-eint.c
++++ b/drivers/pinctrl/mediatek/mtk-eint.c
+@@ -51,6 +51,9 @@ static const struct mtk_eint_regs mtk_generic_eint_regs = {
+ 	.dbnc_ctrl = 0x500,
+ 	.dbnc_set  = 0x600,
+ 	.dbnc_clr  = 0x700,
++	.event     = 0x800,
++	.event_set = 0x840,
++	.event_clr = 0x880,
+ };
+ 
+ const unsigned int debounce_time_mt2701[] = {
+@@ -73,6 +76,10 @@ const unsigned int debounce_time_mt6878[] = {
+ };
+ EXPORT_SYMBOL_GPL(debounce_time_mt6878);
+ 
++const unsigned int debounce_time_mt8901[] = {
++	156, 313, 625, 1250, 20000, 40000, 80000, 160000, 320000, 640000, 0};
++EXPORT_SYMBOL_GPL(debounce_time_mt8901);
++
+ static void __iomem *mtk_eint_get_offset(struct mtk_eint *eint,
+ 					 unsigned int eint_num,
+ 					 unsigned int offset)
+@@ -161,6 +168,111 @@ static void mtk_eint_unmask(struct irq_data *d)
+ 		mtk_eint_flip_edge(eint, d->hwirq);
+ }
+ 
++static void mtk_eint_write_event_mask(struct mtk_eint *eint,
++				      unsigned int eint_num,
++				      unsigned int reg_offset)
++{
++	unsigned int idx, inst;
++	unsigned int mask;
++	void __iomem *reg;
++
++	if (!eint->hw->has_event_mask)
++		return;
++
++	if (eint_num >= eint->hw->ap_num)
++		return;
++
++	idx  = eint->pins[eint_num].index;
++	inst = eint->pins[eint_num].instance;
++
++	if (inst >= eint->nbase)
++		return;
++
++	mask = BIT(idx & 0x1f);
++	reg = mtk_eint_get_offset(eint, eint_num, reg_offset);
++	writel(mask, reg);
++}
++
++/*
++ * Clear the event_clr bit for a single EINT so its wake-event is not
++ * suppressed. Mirrors mtk_eint_unmask() addressing: register is banked
++ * per instance and word-indexed by (idx / 32).
++ */
++static void mtk_eint_event_unmask_one(struct mtk_eint *eint,
++				      unsigned int eint_num)
++{
++	mtk_eint_write_event_mask(eint, eint_num, eint->regs->event_clr);
++}
++
++static bool mtk_eint_is_static_event_unmask_pin(struct mtk_eint *eint,
++						unsigned int eint_num)
++{
++	unsigned int i;
++
++	if (!eint->event_pins)
++		return false;
++
++	for (i = 0; i < eint->num_event_pins; i++) {
++		if (eint->event_pins[i] == eint_num)
++			return true;
++	}
++
++	return false;
++}
++
++/*
++ * Set the event mask for a single EINT so its wake-event is suppressed
++ * again. Callers must skip pins in the SoC's static event-unmask list.
++ */
++static void mtk_eint_event_mask_one(struct mtk_eint *eint,
++				    unsigned int eint_num)
++{
++	mtk_eint_write_event_mask(eint, eint_num, eint->regs->event_set);
++}
++
++/*
++ * Clear the event mask of every pin in the SoC's eint_event_unmask list so
++ * their wake events reach the SPM after init and resume.
++ */
++static void mtk_eint_apply_event_unmask(struct mtk_eint *eint)
++{
++	unsigned int i;
++
++	if (!eint->hw->has_event_mask || !eint->event_pins ||
++	    !eint->num_event_pins)
++		return;
++
++	for (i = 0; i < eint->num_event_pins; i++)
++		mtk_eint_event_unmask_one(eint, eint->event_pins[i]);
++}
++
++static void mtk_eint_apply_wake_event_unmask(struct mtk_eint *eint)
++{
++	unsigned int eint_num, pin, shift;
++	int inst, port, port_num;
++	u32 bits;
++
++	if (!eint->hw->has_event_mask)
++		return;
++
++	for (inst = 0; inst < eint->nbase; inst++) {
++		port_num = DIV_ROUND_UP(eint->base_pin_num[inst], 32);
++		for (port = 0; port < port_num; port++) {
++			bits = eint->wake_mask[inst][port];
++			while (bits) {
++				shift = __ffs(bits);
++				bits &= ~BIT(shift);
++				pin = port * 32 + shift;
++				if (pin >= eint->base_pin_num[inst])
++					continue;
++
++				eint_num = eint->pin_list[inst][pin];
++				mtk_eint_event_unmask_one(eint, eint_num);
++			}
++		}
++	}
++}
++
+ static unsigned int mtk_eint_get_mask(struct mtk_eint *eint,
+ 				      unsigned int eint_num)
+ {
+@@ -239,10 +351,14 @@ static int mtk_eint_irq_set_wake(struct irq_data *d, unsigned int on)
+ 	unsigned int shift = idx & 0x1f;
+ 	unsigned int port = idx >> 5;
+ 
+-	if (on)
++	if (on) {
+ 		eint->wake_mask[inst][port] |= BIT(shift);
+-	else
++		mtk_eint_event_unmask_one(eint, d->hwirq);
++	} else {
+ 		eint->wake_mask[inst][port] &= ~BIT(shift);
++		if (!mtk_eint_is_static_event_unmask_pin(eint, d->hwirq))
++			mtk_eint_event_mask_one(eint, d->hwirq);
++	}
+ 
+ 	return 0;
+ }
+@@ -436,6 +552,8 @@ EXPORT_SYMBOL_GPL(mtk_eint_do_suspend);
+ int mtk_eint_do_resume(struct mtk_eint *eint)
+ {
+ 	mtk_eint_chip_write_mask(eint, eint->cur_mask);
++	mtk_eint_apply_event_unmask(eint);
++	mtk_eint_apply_wake_event_unmask(eint);
+ 
+ 	return 0;
+ }
+@@ -624,6 +742,11 @@ int mtk_eint_do_init(struct mtk_eint *eint, struct mtk_eint_pin *eint_pin)
+ 	irq_set_chained_handler_and_data(eint->irq, mtk_eint_irq_handler,
+ 					 eint);
+ 
++	mtk_eint_apply_event_unmask(eint);
++
++	dev_dbg(eint->dev, "%s completed, %u EINTs registered\n",
++		__func__, eint->hw->ap_num);
++
+ 	return devm_add_action_or_reset(eint->dev, mtk_eint_teardown, eint);
+ 
+ err_eint:
+diff --git a/drivers/pinctrl/mediatek/mtk-eint.h b/drivers/pinctrl/mediatek/mtk-eint.h
+index 3cdd6f631..443c4bec2 100644
+--- a/drivers/pinctrl/mediatek/mtk-eint.h
++++ b/drivers/pinctrl/mediatek/mtk-eint.h
+@@ -31,6 +31,9 @@ struct mtk_eint_regs {
+ 	unsigned int	dbnc_ctrl;
+ 	unsigned int	dbnc_set;
+ 	unsigned int	dbnc_clr;
++	unsigned int	event;
++	unsigned int	event_set;
++	unsigned int	event_clr;
+ };
+ 
+ struct mtk_eint_hw {
+@@ -39,6 +42,7 @@ struct mtk_eint_hw {
+ 	unsigned int	ap_num;
+ 	unsigned int	db_cnt;
+ 	const unsigned int *db_time;
++	bool		has_event_mask;
+ };
+ 
+ struct mtk_eint_pin {
+@@ -53,6 +57,7 @@ extern const unsigned int debounce_time_mt2701[];
+ extern const unsigned int debounce_time_mt6765[];
+ extern const unsigned int debounce_time_mt6795[];
+ extern const unsigned int debounce_time_mt6878[];
++extern const unsigned int debounce_time_mt8901[];
+ 
+ struct mtk_eint;
+ 
+@@ -83,6 +88,12 @@ struct mtk_eint {
+ 	struct mtk_eint_pin *pins;
+ 	u16 num_db_time;
+ 
++	/* Wake-event pin list: bits to clear in event_clr after init/resume
++	 * so wake sources are not suppressed.
++	 */
++	const unsigned int *event_pins;
++	unsigned int num_event_pins;
++
+ 	/* Used to fit into various pinctrl device */
+ 	void *pctl;
+ 	const struct mtk_eint_xt *gpio_xlate;
+diff --git a/drivers/pinctrl/mediatek/pinctrl-mt8901.c b/drivers/pinctrl/mediatek/pinctrl-mt8901.c
+new file mode 100644
+index 000000000..98ac417f9
+--- /dev/null
++++ b/drivers/pinctrl/mediatek/pinctrl-mt8901.c
+@@ -0,0 +1,1492 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Copyright (C) 2025 MediaTek Inc.
++ *
++ */
++
++#include <linux/module.h>
++#include <linux/acpi.h>
++#include "pinctrl-mtk-mt8901.h"
++#include "pinctrl-paris.h"
++
++#define PIN_FIELD_BASE(s_pin, e_pin, i_base, s_addr, x_addrs, s_bit, x_bits)  \
++	PIN_FIELD_CALC(s_pin, e_pin, i_base, s_addr, x_addrs, s_bit, x_bits, 32, 0)
++#define PINS_FIELD_BASE(s_pin, e_pin, i_base, s_addr, x_addrs, s_bit, x_bits) \
++	PIN_FIELD_CALC(s_pin, e_pin, i_base, s_addr, x_addrs, s_bit, x_bits, 32, 1)
++
++static const struct mtk_pin_field_calc mt8901_pin_mode_range[] = {
++	PIN_FIELD(0, 181, 0x0300, 0x10, 0, 4),
++};
++
++static const struct mtk_pin_field_calc mt8901_pin_dir_range[] = {
++	PIN_FIELD(0, 181, 0x0000, 0x10, 0, 1),
++};
++
++static const struct mtk_pin_field_calc mt8901_pin_di_range[] = {
++	PIN_FIELD(0, 181, 0x0200, 0x10, 0, 1),
++};
++
++static const struct mtk_pin_field_calc mt8901_pin_do_range[] = {
++	PIN_FIELD(0, 181, 0x0100, 0x10, 0, 1),
++};
++
++static const struct mtk_pin_field_calc mt8901_pin_smt_range[] = {
++	PIN_FIELD_BASE(0, 0, 8, 0x00c0, 0x10, 0, 1),
++	PIN_FIELD_BASE(1, 1, 8, 0x00c0, 0x10, 1, 1),
++	PIN_FIELD_BASE(2, 2, 8, 0x00c0, 0x10, 2, 1),
++	PIN_FIELD_BASE(3, 3, 8, 0x00c0, 0x10, 3, 1),
++	PIN_FIELD_BASE(4, 4, 8, 0x00c0, 0x10, 4, 1),
++	PIN_FIELD_BASE(5, 5, 8, 0x00c0, 0x10, 5, 1),
++	PIN_FIELD_BASE(6, 6, 8, 0x00c0, 0x10, 6, 1),
++	PIN_FIELD_BASE(7, 7, 8, 0x00c0, 0x10, 7, 1),
++	PIN_FIELD_BASE(8, 8, 2, 0x0120, 0x10, 13, 1),
++	PIN_FIELD_BASE(9, 9, 2, 0x0120, 0x10, 14, 1),
++	PIN_FIELD_BASE(10, 10, 2, 0x0120, 0x10, 15, 1),
++	PIN_FIELD_BASE(11, 11, 2, 0x0120, 0x10, 16, 1),
++	PIN_FIELD_BASE(12, 12, 1, 0x0140, 0x10, 17, 1),
++	PIN_FIELD_BASE(13, 13, 1, 0x0140, 0x10, 18, 1),
++	PIN_FIELD_BASE(14, 14, 1, 0x0140, 0x10, 14, 1),
++	PIN_FIELD_BASE(15, 15, 1, 0x0140, 0x10, 16, 1),
++	PIN_FIELD_BASE(16, 16, 1, 0x0140, 0x10, 19, 1),
++	PIN_FIELD_BASE(17, 17, 1, 0x0140, 0x10, 20, 1),
++	PIN_FIELD_BASE(18, 18, 1, 0x0140, 0x10, 21, 1),
++	PIN_FIELD_BASE(19, 19, 1, 0x0140, 0x10, 27, 1),
++	PIN_FIELD_BASE(20, 20, 1, 0x0140, 0x10, 28, 1),
++	PIN_FIELD_BASE(21, 21, 1, 0x0140, 0x10, 26, 1),
++	PIN_FIELD_BASE(22, 22, 1, 0x0140, 0x10, 25, 1),
++	PIN_FIELD_BASE(23, 23, 1, 0x0140, 0x10, 0, 1),
++	PIN_FIELD_BASE(24, 24, 1, 0x0140, 0x10, 1, 1),
++	PIN_FIELD_BASE(25, 25, 1, 0x0140, 0x10, 2, 1),
++	PIN_FIELD_BASE(26, 26, 1, 0x0140, 0x10, 3, 1),
++	PIN_FIELD_BASE(27, 27, 1, 0x0140, 0x10, 4, 1),
++	PIN_FIELD_BASE(28, 28, 1, 0x0140, 0x10, 5, 1),
++	PIN_FIELD_BASE(29, 29, 1, 0x0140, 0x10, 6, 1),
++	PIN_FIELD_BASE(30, 30, 1, 0x0140, 0x10, 7, 1),
++	PIN_FIELD_BASE(31, 31, 1, 0x0140, 0x10, 8, 1),
++	PIN_FIELD_BASE(32, 32, 9, 0x0100, 0x10, 0, 1),
++	PIN_FIELD_BASE(33, 33, 1, 0x0140, 0x10, 9, 1),
++	PIN_FIELD_BASE(34, 34, 1, 0x0140, 0x10, 10, 1),
++	PIN_FIELD_BASE(35, 35, 1, 0x0140, 0x10, 11, 1),
++	PIN_FIELD_BASE(36, 36, 9, 0x0100, 0x10, 8, 1),
++	PIN_FIELD_BASE(37, 37, 2, 0x0120, 0x10, 17, 1),
++	PIN_FIELD_BASE(38, 38, 2, 0x0120, 0x10, 18, 1),
++	PIN_FIELD_BASE(39, 39, 1, 0x0140, 0x10, 12, 1),
++	PIN_FIELD_BASE(40, 40, 2, 0x0120, 0x10, 1, 1),
++	PIN_FIELD_BASE(41, 41, 2, 0x0120, 0x10, 2, 1),
++	PIN_FIELD_BASE(42, 42, 2, 0x0120, 0x10, 3, 1),
++	PIN_FIELD_BASE(43, 43, 2, 0x0120, 0x10, 4, 1),
++	PIN_FIELD_BASE(44, 44, 2, 0x0120, 0x10, 5, 1),
++	PIN_FIELD_BASE(45, 45, 2, 0x0120, 0x10, 6, 1),
++	PIN_FIELD_BASE(46, 46, 1, 0x0140, 0x10, 13, 1),
++	PIN_FIELD_BASE(47, 47, 1, 0x0140, 0x10, 15, 1),
++	PIN_FIELD_BASE(48, 48, 2, 0x0120, 0x10, 7, 1),
++	PIN_FIELD_BASE(49, 49, 2, 0x0120, 0x10, 8, 1),
++	PIN_FIELD_BASE(50, 50, 2, 0x0120, 0x10, 9, 1),
++	PIN_FIELD_BASE(51, 51, 2, 0x0120, 0x10, 10, 1),
++	PIN_FIELD_BASE(52, 52, 2, 0x0120, 0x10, 11, 1),
++	PIN_FIELD_BASE(53, 53, 2, 0x0120, 0x10, 12, 1),
++	PIN_FIELD_BASE(54, 54, 5, 0x0120, 0x10, 10, 1),
++	PIN_FIELD_BASE(55, 55, 5, 0x0120, 0x10, 11, 1),
++	PIN_FIELD_BASE(56, 56, 1, 0x0140, 0x10, 22, 1),
++	PIN_FIELD_BASE(57, 57, 1, 0x0140, 0x10, 23, 1),
++	PIN_FIELD_BASE(58, 58, 1, 0x0140, 0x10, 24, 1),
++	PIN_FIELD_BASE(59, 59, 2, 0x0120, 0x10, 0, 1),
++	PIN_FIELD_BASE(60, 60, 9, 0x0100, 0x10, 1, 1),
++	PIN_FIELD_BASE(61, 61, 9, 0x0100, 0x10, 2, 1),
++	PIN_FIELD_BASE(62, 62, 9, 0x0100, 0x10, 3, 1),
++	PIN_FIELD_BASE(63, 63, 9, 0x0100, 0x10, 4, 1),
++	PIN_FIELD_BASE(64, 64, 9, 0x0100, 0x10, 5, 1),
++	PIN_FIELD_BASE(65, 65, 9, 0x0100, 0x10, 6, 1),
++	PIN_FIELD_BASE(66, 66, 5, 0x0120, 0x10, 0, 1),
++	PIN_FIELD_BASE(67, 67, 5, 0x0120, 0x10, 1, 1),
++	PIN_FIELD_BASE(68, 68, 9, 0x0100, 0x10, 7, 1),
++	PIN_FIELD_BASE(69, 69, 7, 0x0110, 0x10, 0, 1),
++	PIN_FIELD_BASE(70, 70, 7, 0x0110, 0x10, 1, 1),
++	PIN_FIELD_BASE(71, 71, 7, 0x0110, 0x10, 2, 1),
++	PIN_FIELD_BASE(72, 72, 7, 0x0110, 0x10, 3, 1),
++	PIN_FIELD_BASE(73, 73, 7, 0x0110, 0x10, 4, 1),
++	PIN_FIELD_BASE(74, 74, 7, 0x0110, 0x10, 5, 1),
++	PIN_FIELD_BASE(75, 75, 7, 0x0110, 0x10, 6, 1),
++	PIN_FIELD_BASE(76, 76, 7, 0x0110, 0x10, 7, 1),
++	PIN_FIELD_BASE(77, 77, 7, 0x0110, 0x10, 8, 1),
++	PIN_FIELD_BASE(78, 78, 7, 0x0110, 0x10, 9, 1),
++	PIN_FIELD_BASE(79, 79, 7, 0x0110, 0x10, 10, 1),
++	PIN_FIELD_BASE(80, 80, 7, 0x0110, 0x10, 11, 1),
++	PIN_FIELD_BASE(81, 81, 7, 0x0110, 0x10, 12, 1),
++	PIN_FIELD_BASE(82, 82, 7, 0x0110, 0x10, 13, 1),
++	PIN_FIELD_BASE(83, 83, 7, 0x0110, 0x10, 14, 1),
++	PIN_FIELD_BASE(84, 84, 7, 0x0110, 0x10, 15, 1),
++	PIN_FIELD_BASE(85, 85, 7, 0x0110, 0x10, 16, 1),
++	PIN_FIELD_BASE(86, 86, 7, 0x0110, 0x10, 17, 1),
++	PIN_FIELD_BASE(87, 87, 7, 0x0110, 0x10, 18, 1),
++	PIN_FIELD_BASE(88, 88, 7, 0x0110, 0x10, 19, 1),
++	PIN_FIELD_BASE(89, 89, 7, 0x0110, 0x10, 20, 1),
++	PIN_FIELD_BASE(90, 90, 7, 0x0110, 0x10, 21, 1),
++	PIN_FIELD_BASE(91, 91, 7, 0x0110, 0x10, 22, 1),
++	PIN_FIELD_BASE(92, 92, 3, 0x0130, 0x10, 16, 1),
++	PIN_FIELD_BASE(93, 93, 3, 0x0130, 0x10, 17, 1),
++	PIN_FIELD_BASE(94, 94, 3, 0x0130, 0x10, 18, 1),
++	PIN_FIELD_BASE(95, 95, 3, 0x0130, 0x10, 19, 1),
++	PIN_FIELD_BASE(96, 96, 3, 0x0130, 0x10, 20, 1),
++	PIN_FIELD_BASE(97, 97, 3, 0x0130, 0x10, 21, 1),
++	PIN_FIELD_BASE(98, 98, 3, 0x0130, 0x10, 22, 1),
++	PIN_FIELD_BASE(99, 99, 3, 0x0130, 0x10, 23, 1),
++	PIN_FIELD_BASE(100, 100, 3, 0x0130, 0x10, 24, 1),
++	PIN_FIELD_BASE(101, 101, 3, 0x0130, 0x10, 25, 1),
++	PIN_FIELD_BASE(102, 102, 3, 0x0130, 0x10, 26, 1),
++	PIN_FIELD_BASE(103, 103, 3, 0x0130, 0x10, 27, 1),
++	PIN_FIELD_BASE(104, 104, 3, 0x0130, 0x10, 28, 1),
++	PIN_FIELD_BASE(105, 105, 3, 0x0130, 0x10, 29, 1),
++	PIN_FIELD_BASE(106, 106, 8, 0x00c0, 0x10, 8, 1),
++	PIN_FIELD_BASE(107, 107, 8, 0x00c0, 0x10, 9, 1),
++	PIN_FIELD_BASE(108, 108, 8, 0x00c0, 0x10, 10, 1),
++	PIN_FIELD_BASE(109, 109, 8, 0x00c0, 0x10, 11, 1),
++	PIN_FIELD_BASE(110, 110, 8, 0x00c0, 0x10, 12, 1),
++	PIN_FIELD_BASE(111, 111, 8, 0x00c0, 0x10, 13, 1),
++	PIN_FIELD_BASE(112, 112, 5, 0x0120, 0x10, 15, 1),
++	PIN_FIELD_BASE(113, 113, 5, 0x0120, 0x10, 16, 1),
++	PIN_FIELD_BASE(114, 114, 5, 0x0120, 0x10, 17, 1),
++	PIN_FIELD_BASE(115, 115, 5, 0x0120, 0x10, 18, 1),
++	PIN_FIELD_BASE(116, 116, 5, 0x0120, 0x10, 19, 1),
++	PIN_FIELD_BASE(117, 117, 4, 0x0110, 0x10, 8, 1),
++	PIN_FIELD_BASE(118, 118, 4, 0x0110, 0x10, 9, 1),
++	PIN_FIELD_BASE(119, 119, 4, 0x0110, 0x10, 10, 1),
++	PIN_FIELD_BASE(120, 120, 4, 0x0110, 0x10, 11, 1),
++	PIN_FIELD_BASE(121, 121, 4, 0x0110, 0x10, 12, 1),
++	PIN_FIELD_BASE(122, 122, 4, 0x0110, 0x10, 13, 1),
++	PIN_FIELD_BASE(123, 123, 4, 0x0110, 0x10, 14, 1),
++	PIN_FIELD_BASE(124, 124, 4, 0x0110, 0x10, 15, 1),
++	PIN_FIELD_BASE(125, 125, 4, 0x0110, 0x10, 16, 1),
++	PIN_FIELD_BASE(126, 126, 5, 0x0120, 0x10, 6, 1),
++	PIN_FIELD_BASE(127, 127, 5, 0x0120, 0x10, 7, 1),
++	PIN_FIELD_BASE(128, 128, 5, 0x0120, 0x10, 8, 1),
++	PIN_FIELD_BASE(129, 129, 5, 0x0120, 0x10, 9, 1),
++	PIN_FIELD_BASE(130, 130, 4, 0x0110, 0x10, 17, 1),
++	PIN_FIELD_BASE(131, 131, 4, 0x0110, 0x10, 18, 1),
++	PIN_FIELD_BASE(132, 132, 4, 0x0110, 0x10, 19, 1),
++	PIN_FIELD_BASE(133, 133, 4, 0x0110, 0x10, 20, 1),
++	PIN_FIELD_BASE(134, 134, 3, 0x0130, 0x10, 0, 1),
++	PIN_FIELD_BASE(135, 135, 3, 0x0130, 0x10, 1, 1),
++	PIN_FIELD_BASE(136, 136, 3, 0x0130, 0x10, 2, 1),
++	PIN_FIELD_BASE(137, 137, 3, 0x0130, 0x10, 3, 1),
++	PIN_FIELD_BASE(138, 138, 3, 0x0130, 0x10, 4, 1),
++	PIN_FIELD_BASE(139, 139, 3, 0x0130, 0x10, 5, 1),
++	PIN_FIELD_BASE(140, 140, 3, 0x0130, 0x10, 6, 1),
++	PIN_FIELD_BASE(141, 141, 3, 0x0130, 0x10, 7, 1),
++	PIN_FIELD_BASE(142, 142, 3, 0x0130, 0x10, 8, 1),
++	PIN_FIELD_BASE(143, 143, 3, 0x0130, 0x10, 9, 1),
++	PIN_FIELD_BASE(144, 144, 3, 0x0130, 0x10, 10, 1),
++	PIN_FIELD_BASE(145, 145, 3, 0x0130, 0x10, 11, 1),
++	PIN_FIELD_BASE(146, 146, 3, 0x0130, 0x10, 12, 1),
++	PIN_FIELD_BASE(147, 147, 3, 0x0130, 0x10, 13, 1),
++	PIN_FIELD_BASE(148, 148, 3, 0x0130, 0x10, 14, 1),
++	PIN_FIELD_BASE(149, 149, 3, 0x0130, 0x10, 15, 1),
++	PIN_FIELD_BASE(150, 150, 4, 0x0110, 0x10, 21, 1),
++	PIN_FIELD_BASE(151, 151, 4, 0x0110, 0x10, 26, 1),
++	PIN_FIELD_BASE(152, 152, 4, 0x0110, 0x10, 25, 1),
++	PIN_FIELD_BASE(153, 153, 4, 0x0110, 0x10, 24, 1),
++	PIN_FIELD_BASE(154, 154, 4, 0x0110, 0x10, 22, 1),
++	PIN_FIELD_BASE(155, 155, 4, 0x0110, 0x10, 23, 1),
++	PIN_FIELD_BASE(156, 156, 4, 0x0110, 0x10, 0, 1),
++	PIN_FIELD_BASE(157, 157, 4, 0x0110, 0x10, 1, 1),
++	PIN_FIELD_BASE(158, 158, 4, 0x0110, 0x10, 2, 1),
++	PIN_FIELD_BASE(159, 159, 4, 0x0110, 0x10, 3, 1),
++	PIN_FIELD_BASE(160, 160, 4, 0x0110, 0x10, 4, 1),
++	PIN_FIELD_BASE(161, 161, 4, 0x0110, 0x10, 5, 1),
++	PIN_FIELD_BASE(162, 162, 4, 0x0110, 0x10, 6, 1),
++	PIN_FIELD_BASE(163, 163, 4, 0x0110, 0x10, 7, 1),
++	PIN_FIELD_BASE(164, 164, 5, 0x0120, 0x10, 12, 1),
++	PIN_FIELD_BASE(165, 165, 5, 0x0120, 0x10, 3, 1),
++	PIN_FIELD_BASE(166, 166, 5, 0x0120, 0x10, 4, 1),
++	PIN_FIELD_BASE(167, 167, 5, 0x0120, 0x10, 2, 1),
++	PIN_FIELD_BASE(168, 168, 5, 0x0120, 0x10, 13, 1),
++	PIN_FIELD_BASE(169, 169, 5, 0x0120, 0x10, 14, 1),
++	PIN_FIELD_BASE(170, 170, 5, 0x0120, 0x10, 5, 1),
++	PIN_FIELD_BASE(171, 171, 6, 0x00c0, 0x10, 0, 1),
++	PIN_FIELD_BASE(172, 172, 6, 0x00c0, 0x10, 1, 1),
++	PIN_FIELD_BASE(173, 173, 6, 0x00c0, 0x10, 2, 1),
++	PIN_FIELD_BASE(174, 174, 6, 0x00c0, 0x10, 3, 1),
++	PIN_FIELD_BASE(175, 175, 6, 0x00c0, 0x10, 4, 1),
++	PIN_FIELD_BASE(176, 176, 6, 0x00c0, 0x10, 5, 1),
++	PIN_FIELD_BASE(177, 177, 6, 0x00c0, 0x10, 6, 1),
++	PIN_FIELD_BASE(178, 178, 6, 0x00c0, 0x10, 7, 1),
++	PIN_FIELD_BASE(179, 179, 6, 0x00c0, 0x10, 8, 1),
++	PIN_FIELD_BASE(180, 180, 6, 0x00c0, 0x10, 9, 1),
++	PIN_FIELD_BASE(181, 181, 10, 0x0080, 0x10, 0, 1),
++};
++
++static const struct mtk_pin_field_calc mt8901_pin_ies_range[] = {
++	PIN_FIELD_BASE(0, 0, 8, 0x0050, 0x10, 0, 1),
++	PIN_FIELD_BASE(1, 1, 8, 0x0050, 0x10, 1, 1),
++	PIN_FIELD_BASE(2, 2, 8, 0x0050, 0x10, 2, 1),
++	PIN_FIELD_BASE(3, 3, 8, 0x0050, 0x10, 3, 1),
++	PIN_FIELD_BASE(4, 4, 8, 0x0050, 0x10, 4, 1),
++	PIN_FIELD_BASE(5, 5, 8, 0x0050, 0x10, 5, 1),
++	PIN_FIELD_BASE(6, 6, 8, 0x0050, 0x10, 6, 1),
++	PIN_FIELD_BASE(7, 7, 8, 0x0050, 0x10, 7, 1),
++	PIN_FIELD_BASE(8, 8, 2, 0x0070, 0x10, 13, 1),
++	PIN_FIELD_BASE(9, 9, 2, 0x0070, 0x10, 14, 1),
++	PIN_FIELD_BASE(10, 10, 2, 0x0070, 0x10, 15, 1),
++	PIN_FIELD_BASE(11, 11, 2, 0x0070, 0x10, 16, 1),
++	PIN_FIELD_BASE(12, 12, 1, 0x0080, 0x10, 17, 1),
++	PIN_FIELD_BASE(13, 13, 1, 0x0080, 0x10, 18, 1),
++	PIN_FIELD_BASE(14, 14, 1, 0x0080, 0x10, 14, 1),
++	PIN_FIELD_BASE(15, 15, 1, 0x0080, 0x10, 16, 1),
++	PIN_FIELD_BASE(16, 16, 1, 0x0080, 0x10, 19, 1),
++	PIN_FIELD_BASE(17, 17, 1, 0x0080, 0x10, 20, 1),
++	PIN_FIELD_BASE(18, 18, 1, 0x0080, 0x10, 21, 1),
++	PIN_FIELD_BASE(19, 19, 1, 0x0080, 0x10, 27, 1),
++	PIN_FIELD_BASE(20, 20, 1, 0x0080, 0x10, 28, 1),
++	PIN_FIELD_BASE(21, 21, 1, 0x0080, 0x10, 26, 1),
++	PIN_FIELD_BASE(22, 22, 1, 0x0080, 0x10, 25, 1),
++	PIN_FIELD_BASE(23, 23, 1, 0x0080, 0x10, 0, 1),
++	PIN_FIELD_BASE(24, 24, 1, 0x0080, 0x10, 1, 1),
++	PIN_FIELD_BASE(25, 25, 1, 0x0080, 0x10, 2, 1),
++	PIN_FIELD_BASE(26, 26, 1, 0x0080, 0x10, 3, 1),
++	PIN_FIELD_BASE(27, 27, 1, 0x0080, 0x10, 4, 1),
++	PIN_FIELD_BASE(28, 28, 1, 0x0080, 0x10, 5, 1),
++	PIN_FIELD_BASE(29, 29, 1, 0x0080, 0x10, 6, 1),
++	PIN_FIELD_BASE(30, 30, 1, 0x0080, 0x10, 7, 1),
++	PIN_FIELD_BASE(31, 31, 1, 0x0080, 0x10, 8, 1),
++	PIN_FIELD_BASE(32, 32, 9, 0x0060, 0x10, 0, 1),
++	PIN_FIELD_BASE(33, 33, 1, 0x0080, 0x10, 9, 1),
++	PIN_FIELD_BASE(34, 34, 1, 0x0080, 0x10, 10, 1),
++	PIN_FIELD_BASE(35, 35, 1, 0x0080, 0x10, 11, 1),
++	PIN_FIELD_BASE(36, 36, 9, 0x0060, 0x10, 8, 1),
++	PIN_FIELD_BASE(37, 37, 2, 0x0070, 0x10, 17, 1),
++	PIN_FIELD_BASE(38, 38, 2, 0x0070, 0x10, 18, 1),
++	PIN_FIELD_BASE(39, 39, 1, 0x0080, 0x10, 12, 1),
++	PIN_FIELD_BASE(40, 40, 2, 0x0070, 0x10, 1, 1),
++	PIN_FIELD_BASE(41, 41, 2, 0x0070, 0x10, 2, 1),
++	PIN_FIELD_BASE(42, 42, 2, 0x0070, 0x10, 3, 1),
++	PIN_FIELD_BASE(43, 43, 2, 0x0070, 0x10, 4, 1),
++	PIN_FIELD_BASE(44, 44, 2, 0x0070, 0x10, 5, 1),
++	PIN_FIELD_BASE(45, 45, 2, 0x0070, 0x10, 6, 1),
++	PIN_FIELD_BASE(46, 46, 1, 0x0080, 0x10, 13, 1),
++	PIN_FIELD_BASE(47, 47, 1, 0x0080, 0x10, 15, 1),
++	PIN_FIELD_BASE(48, 48, 2, 0x0070, 0x10, 7, 1),
++	PIN_FIELD_BASE(49, 49, 2, 0x0070, 0x10, 8, 1),
++	PIN_FIELD_BASE(50, 50, 2, 0x0070, 0x10, 9, 1),
++	PIN_FIELD_BASE(51, 51, 2, 0x0070, 0x10, 10, 1),
++	PIN_FIELD_BASE(52, 52, 2, 0x0070, 0x10, 11, 1),
++	PIN_FIELD_BASE(53, 53, 2, 0x0070, 0x10, 12, 1),
++	PIN_FIELD_BASE(54, 54, 5, 0x0060, 0x10, 10, 1),
++	PIN_FIELD_BASE(55, 55, 5, 0x0060, 0x10, 11, 1),
++	PIN_FIELD_BASE(56, 56, 1, 0x0080, 0x10, 22, 1),
++	PIN_FIELD_BASE(57, 57, 1, 0x0080, 0x10, 23, 1),
++	PIN_FIELD_BASE(58, 58, 1, 0x0080, 0x10, 24, 1),
++	PIN_FIELD_BASE(59, 59, 2, 0x0070, 0x10, 0, 1),
++	PIN_FIELD_BASE(60, 60, 9, 0x0060, 0x10, 1, 1),
++	PIN_FIELD_BASE(61, 61, 9, 0x0060, 0x10, 2, 1),
++	PIN_FIELD_BASE(62, 62, 9, 0x0060, 0x10, 3, 1),
++	PIN_FIELD_BASE(63, 63, 9, 0x0060, 0x10, 4, 1),
++	PIN_FIELD_BASE(64, 64, 9, 0x0060, 0x10, 5, 1),
++	PIN_FIELD_BASE(65, 65, 9, 0x0060, 0x10, 6, 1),
++	PIN_FIELD_BASE(66, 66, 5, 0x0060, 0x10, 0, 1),
++	PIN_FIELD_BASE(67, 67, 5, 0x0060, 0x10, 1, 1),
++	PIN_FIELD_BASE(68, 68, 9, 0x0060, 0x10, 7, 1),
++	PIN_FIELD_BASE(69, 69, 7, 0x0070, 0x10, 0, 1),
++	PIN_FIELD_BASE(70, 70, 7, 0x0070, 0x10, 1, 1),
++	PIN_FIELD_BASE(71, 71, 7, 0x0070, 0x10, 2, 1),
++	PIN_FIELD_BASE(72, 72, 7, 0x0070, 0x10, 3, 1),
++	PIN_FIELD_BASE(73, 73, 7, 0x0070, 0x10, 4, 1),
++	PIN_FIELD_BASE(74, 74, 7, 0x0070, 0x10, 5, 1),
++	PIN_FIELD_BASE(75, 75, 7, 0x0070, 0x10, 6, 1),
++	PIN_FIELD_BASE(76, 76, 7, 0x0070, 0x10, 7, 1),
++	PIN_FIELD_BASE(77, 77, 7, 0x0070, 0x10, 8, 1),
++	PIN_FIELD_BASE(78, 78, 7, 0x0070, 0x10, 9, 1),
++	PIN_FIELD_BASE(79, 79, 7, 0x0070, 0x10, 10, 1),
++	PIN_FIELD_BASE(80, 80, 7, 0x0070, 0x10, 11, 1),
++	PIN_FIELD_BASE(81, 81, 7, 0x0070, 0x10, 12, 1),
++	PIN_FIELD_BASE(82, 82, 7, 0x0070, 0x10, 13, 1),
++	PIN_FIELD_BASE(83, 83, 7, 0x0070, 0x10, 14, 1),
++	PIN_FIELD_BASE(84, 84, 7, 0x0070, 0x10, 15, 1),
++	PIN_FIELD_BASE(85, 85, 7, 0x0070, 0x10, 16, 1),
++	PIN_FIELD_BASE(86, 86, 7, 0x0070, 0x10, 17, 1),
++	PIN_FIELD_BASE(87, 87, 7, 0x0070, 0x10, 18, 1),
++	PIN_FIELD_BASE(88, 88, 7, 0x0070, 0x10, 19, 1),
++	PIN_FIELD_BASE(89, 89, 7, 0x0070, 0x10, 20, 1),
++	PIN_FIELD_BASE(90, 90, 7, 0x0070, 0x10, 21, 1),
++	PIN_FIELD_BASE(91, 91, 7, 0x0070, 0x10, 22, 1),
++	PIN_FIELD_BASE(92, 92, 3, 0x0080, 0x10, 16, 1),
++	PIN_FIELD_BASE(93, 93, 3, 0x0080, 0x10, 17, 1),
++	PIN_FIELD_BASE(94, 94, 3, 0x0080, 0x10, 18, 1),
++	PIN_FIELD_BASE(95, 95, 3, 0x0080, 0x10, 19, 1),
++	PIN_FIELD_BASE(96, 96, 3, 0x0080, 0x10, 20, 1),
++	PIN_FIELD_BASE(97, 97, 3, 0x0080, 0x10, 21, 1),
++	PIN_FIELD_BASE(98, 98, 3, 0x0080, 0x10, 22, 1),
++	PIN_FIELD_BASE(99, 99, 3, 0x0080, 0x10, 23, 1),
++	PIN_FIELD_BASE(100, 100, 3, 0x0080, 0x10, 24, 1),
++	PIN_FIELD_BASE(101, 101, 3, 0x0080, 0x10, 25, 1),
++	PIN_FIELD_BASE(102, 102, 3, 0x0080, 0x10, 26, 1),
++	PIN_FIELD_BASE(103, 103, 3, 0x0080, 0x10, 27, 1),
++	PIN_FIELD_BASE(104, 104, 3, 0x0080, 0x10, 28, 1),
++	PIN_FIELD_BASE(105, 105, 3, 0x0080, 0x10, 29, 1),
++	PIN_FIELD_BASE(106, 106, 8, 0x0050, 0x10, 8, 1),
++	PIN_FIELD_BASE(107, 107, 8, 0x0050, 0x10, 9, 1),
++	PIN_FIELD_BASE(108, 108, 8, 0x0050, 0x10, 10, 1),
++	PIN_FIELD_BASE(109, 109, 8, 0x0050, 0x10, 11, 1),
++	PIN_FIELD_BASE(110, 110, 8, 0x0050, 0x10, 12, 1),
++	PIN_FIELD_BASE(111, 111, 8, 0x0050, 0x10, 13, 1),
++	PIN_FIELD_BASE(112, 112, 5, 0x0060, 0x10, 15, 1),
++	PIN_FIELD_BASE(113, 113, 5, 0x0060, 0x10, 16, 1),
++	PIN_FIELD_BASE(114, 114, 5, 0x0060, 0x10, 17, 1),
++	PIN_FIELD_BASE(115, 115, 5, 0x0060, 0x10, 18, 1),
++	PIN_FIELD_BASE(116, 116, 5, 0x0060, 0x10, 19, 1),
++	PIN_FIELD_BASE(117, 117, 4, 0x0060, 0x10, 8, 1),
++	PIN_FIELD_BASE(118, 118, 4, 0x0060, 0x10, 9, 1),
++	PIN_FIELD_BASE(119, 119, 4, 0x0060, 0x10, 10, 1),
++	PIN_FIELD_BASE(120, 120, 4, 0x0060, 0x10, 11, 1),
++	PIN_FIELD_BASE(121, 121, 4, 0x0060, 0x10, 12, 1),
++	PIN_FIELD_BASE(122, 122, 4, 0x0060, 0x10, 13, 1),
++	PIN_FIELD_BASE(123, 123, 4, 0x0060, 0x10, 14, 1),
++	PIN_FIELD_BASE(124, 124, 4, 0x0060, 0x10, 15, 1),
++	PIN_FIELD_BASE(125, 125, 4, 0x0060, 0x10, 16, 1),
++	PIN_FIELD_BASE(126, 126, 5, 0x0060, 0x10, 6, 1),
++	PIN_FIELD_BASE(127, 127, 5, 0x0060, 0x10, 7, 1),
++	PIN_FIELD_BASE(128, 128, 5, 0x0060, 0x10, 8, 1),
++	PIN_FIELD_BASE(129, 129, 5, 0x0060, 0x10, 9, 1),
++	PIN_FIELD_BASE(130, 130, 4, 0x0060, 0x10, 17, 1),
++	PIN_FIELD_BASE(131, 131, 4, 0x0060, 0x10, 18, 1),
++	PIN_FIELD_BASE(132, 132, 4, 0x0060, 0x10, 19, 1),
++	PIN_FIELD_BASE(133, 133, 4, 0x0060, 0x10, 20, 1),
++	PIN_FIELD_BASE(134, 134, 3, 0x0080, 0x10, 0, 1),
++	PIN_FIELD_BASE(135, 135, 3, 0x0080, 0x10, 1, 1),
++	PIN_FIELD_BASE(136, 136, 3, 0x0080, 0x10, 2, 1),
++	PIN_FIELD_BASE(137, 137, 3, 0x0080, 0x10, 3, 1),
++	PIN_FIELD_BASE(138, 138, 3, 0x0080, 0x10, 4, 1),
++	PIN_FIELD_BASE(139, 139, 3, 0x0080, 0x10, 5, 1),
++	PIN_FIELD_BASE(140, 140, 3, 0x0080, 0x10, 6, 1),
++	PIN_FIELD_BASE(141, 141, 3, 0x0080, 0x10, 7, 1),
++	PIN_FIELD_BASE(142, 142, 3, 0x0080, 0x10, 8, 1),
++	PIN_FIELD_BASE(143, 143, 3, 0x0080, 0x10, 9, 1),
++	PIN_FIELD_BASE(144, 144, 3, 0x0080, 0x10, 10, 1),
++	PIN_FIELD_BASE(145, 145, 3, 0x0080, 0x10, 11, 1),
++	PIN_FIELD_BASE(146, 146, 3, 0x0080, 0x10, 12, 1),
++	PIN_FIELD_BASE(147, 147, 3, 0x0080, 0x10, 13, 1),
++	PIN_FIELD_BASE(148, 148, 3, 0x0080, 0x10, 14, 1),
++	PIN_FIELD_BASE(149, 149, 3, 0x0080, 0x10, 15, 1),
++	PIN_FIELD_BASE(150, 150, 4, 0x0060, 0x10, 21, 1),
++	PIN_FIELD_BASE(151, 151, 4, 0x0060, 0x10, 26, 1),
++	PIN_FIELD_BASE(152, 152, 4, 0x0060, 0x10, 25, 1),
++	PIN_FIELD_BASE(153, 153, 4, 0x0060, 0x10, 24, 1),
++	PIN_FIELD_BASE(154, 154, 4, 0x0060, 0x10, 22, 1),
++	PIN_FIELD_BASE(155, 155, 4, 0x0060, 0x10, 23, 1),
++	PIN_FIELD_BASE(156, 156, 4, 0x0060, 0x10, 0, 1),
++	PIN_FIELD_BASE(157, 157, 4, 0x0060, 0x10, 1, 1),
++	PIN_FIELD_BASE(158, 158, 4, 0x0060, 0x10, 2, 1),
++	PIN_FIELD_BASE(159, 159, 4, 0x0060, 0x10, 3, 1),
++	PIN_FIELD_BASE(160, 160, 4, 0x0060, 0x10, 4, 1),
++	PIN_FIELD_BASE(161, 161, 4, 0x0060, 0x10, 5, 1),
++	PIN_FIELD_BASE(162, 162, 4, 0x0060, 0x10, 6, 1),
++	PIN_FIELD_BASE(163, 163, 4, 0x0060, 0x10, 7, 1),
++	PIN_FIELD_BASE(164, 164, 5, 0x0060, 0x10, 12, 1),
++	PIN_FIELD_BASE(165, 165, 5, 0x0060, 0x10, 3, 1),
++	PIN_FIELD_BASE(166, 166, 5, 0x0060, 0x10, 4, 1),
++	PIN_FIELD_BASE(167, 167, 5, 0x0060, 0x10, 2, 1),
++	PIN_FIELD_BASE(168, 168, 5, 0x0060, 0x10, 13, 1),
++	PIN_FIELD_BASE(169, 169, 5, 0x0060, 0x10, 14, 1),
++	PIN_FIELD_BASE(170, 170, 5, 0x0060, 0x10, 5, 1),
++	PIN_FIELD_BASE(171, 171, 6, 0x0050, 0x10, 0, 1),
++	PIN_FIELD_BASE(172, 172, 6, 0x0050, 0x10, 1, 1),
++	PIN_FIELD_BASE(173, 173, 6, 0x0050, 0x10, 2, 1),
++	PIN_FIELD_BASE(174, 174, 6, 0x0050, 0x10, 3, 1),
++	PIN_FIELD_BASE(175, 175, 6, 0x0050, 0x10, 4, 1),
++	PIN_FIELD_BASE(176, 176, 6, 0x0050, 0x10, 5, 1),
++	PIN_FIELD_BASE(177, 177, 6, 0x0050, 0x10, 6, 1),
++	PIN_FIELD_BASE(178, 178, 6, 0x0050, 0x10, 7, 1),
++	PIN_FIELD_BASE(179, 179, 6, 0x0050, 0x10, 8, 1),
++	PIN_FIELD_BASE(180, 180, 6, 0x0050, 0x10, 9, 1),
++	PIN_FIELD_BASE(181, 181, 10, 0x0020, 0x10, 0, 1),
++};
++
++static const struct mtk_pin_field_calc mt8901_pin_pupd_range[] = {
++	PIN_FIELD_BASE(0, 0, 8, 0x0080, 0x10, 0, 1),
++	PIN_FIELD_BASE(1, 1, 8, 0x0080, 0x10, 1, 1),
++	PIN_FIELD_BASE(2, 2, 8, 0x0080, 0x10, 2, 1),
++	PIN_FIELD_BASE(3, 3, 8, 0x0080, 0x10, 3, 1),
++	PIN_FIELD_BASE(4, 4, 8, 0x0080, 0x10, 4, 1),
++	PIN_FIELD_BASE(5, 5, 8, 0x0080, 0x10, 5, 1),
++	PIN_FIELD_BASE(6, 6, 8, 0x0080, 0x10, 6, 1),
++	PIN_FIELD_BASE(7, 7, 8, 0x0080, 0x10, 7, 1),
++	PIN_FIELD_BASE(14, 14, 1, 0x00c0, 0x10, 14, 1),
++	PIN_FIELD_BASE(15, 15, 1, 0x00c0, 0x10, 16, 1),
++	PIN_FIELD_BASE(16, 16, 1, 0x00c0, 0x10, 17, 1),
++	PIN_FIELD_BASE(19, 19, 1, 0x00c0, 0x10, 21, 1),
++	PIN_FIELD_BASE(20, 20, 1, 0x00c0, 0x10, 22, 1),
++	PIN_FIELD_BASE(21, 21, 1, 0x00c0, 0x10, 20, 1),
++	PIN_FIELD_BASE(22, 22, 1, 0x00c0, 0x10, 19, 1),
++	PIN_FIELD_BASE(23, 23, 1, 0x00c0, 0x10, 0, 1),
++	PIN_FIELD_BASE(24, 24, 1, 0x00c0, 0x10, 1, 1),
++	PIN_FIELD_BASE(25, 25, 1, 0x00c0, 0x10, 2, 1),
++	PIN_FIELD_BASE(26, 26, 1, 0x00c0, 0x10, 3, 1),
++	PIN_FIELD_BASE(27, 27, 1, 0x00c0, 0x10, 4, 1),
++	PIN_FIELD_BASE(28, 28, 1, 0x00c0, 0x10, 5, 1),
++	PIN_FIELD_BASE(29, 29, 1, 0x00c0, 0x10, 6, 1),
++	PIN_FIELD_BASE(30, 30, 1, 0x00c0, 0x10, 7, 1),
++	PIN_FIELD_BASE(31, 31, 1, 0x00c0, 0x10, 8, 1),
++	PIN_FIELD_BASE(32, 32, 9, 0x00a0, 0x10, 0, 1),
++	PIN_FIELD_BASE(33, 33, 1, 0x00c0, 0x10, 9, 1),
++	PIN_FIELD_BASE(34, 34, 1, 0x00c0, 0x10, 10, 1),
++	PIN_FIELD_BASE(35, 35, 1, 0x00c0, 0x10, 11, 1),
++	PIN_FIELD_BASE(36, 36, 9, 0x00a0, 0x10, 6, 1),
++	PIN_FIELD_BASE(37, 37, 2, 0x00b0, 0x10, 10, 1),
++	PIN_FIELD_BASE(38, 38, 2, 0x00b0, 0x10, 11, 1),
++	PIN_FIELD_BASE(39, 39, 1, 0x00c0, 0x10, 12, 1),
++	PIN_FIELD_BASE(40, 40, 2, 0x00b0, 0x10, 0, 1),
++	PIN_FIELD_BASE(41, 41, 2, 0x00b0, 0x10, 1, 1),
++	PIN_FIELD_BASE(42, 42, 2, 0x00b0, 0x10, 2, 1),
++	PIN_FIELD_BASE(43, 43, 2, 0x00b0, 0x10, 3, 1),
++	PIN_FIELD_BASE(44, 44, 2, 0x00b0, 0x10, 4, 1),
++	PIN_FIELD_BASE(45, 45, 2, 0x00b0, 0x10, 5, 1),
++	PIN_FIELD_BASE(46, 46, 1, 0x00c0, 0x10, 13, 1),
++	PIN_FIELD_BASE(47, 47, 1, 0x00c0, 0x10, 15, 1),
++	PIN_FIELD_BASE(48, 48, 2, 0x00b0, 0x10, 6, 1),
++	PIN_FIELD_BASE(49, 49, 2, 0x00b0, 0x10, 7, 1),
++	PIN_FIELD_BASE(50, 50, 2, 0x00b0, 0x10, 8, 1),
++	PIN_FIELD_BASE(51, 51, 2, 0x00b0, 0x10, 9, 1),
++	PIN_FIELD_BASE(58, 58, 1, 0x00c0, 0x10, 18, 1),
++	PIN_FIELD_BASE(62, 62, 9, 0x00a0, 0x10, 1, 1),
++	PIN_FIELD_BASE(63, 63, 9, 0x00a0, 0x10, 2, 1),
++	PIN_FIELD_BASE(64, 64, 9, 0x00a0, 0x10, 3, 1),
++	PIN_FIELD_BASE(65, 65, 9, 0x00a0, 0x10, 4, 1),
++	PIN_FIELD_BASE(68, 68, 9, 0x00a0, 0x10, 5, 1),
++	PIN_FIELD_BASE(74, 74, 7, 0x00b0, 0x10, 0, 1),
++	PIN_FIELD_BASE(75, 75, 7, 0x00b0, 0x10, 1, 1),
++	PIN_FIELD_BASE(76, 76, 7, 0x00b0, 0x10, 2, 1),
++	PIN_FIELD_BASE(77, 77, 7, 0x00b0, 0x10, 3, 1),
++	PIN_FIELD_BASE(78, 78, 7, 0x00b0, 0x10, 4, 1),
++	PIN_FIELD_BASE(79, 79, 7, 0x00b0, 0x10, 5, 1),
++	PIN_FIELD_BASE(80, 80, 7, 0x00b0, 0x10, 6, 1),
++	PIN_FIELD_BASE(81, 81, 7, 0x00b0, 0x10, 7, 1),
++	PIN_FIELD_BASE(82, 82, 7, 0x00b0, 0x10, 8, 1),
++	PIN_FIELD_BASE(83, 83, 7, 0x00b0, 0x10, 9, 1),
++	PIN_FIELD_BASE(84, 84, 7, 0x00b0, 0x10, 10, 1),
++	PIN_FIELD_BASE(85, 85, 7, 0x00b0, 0x10, 11, 1),
++	PIN_FIELD_BASE(86, 86, 7, 0x00b0, 0x10, 12, 1),
++	PIN_FIELD_BASE(87, 87, 7, 0x00b0, 0x10, 13, 1),
++	PIN_FIELD_BASE(90, 90, 7, 0x00b0, 0x10, 14, 1),
++	PIN_FIELD_BASE(91, 91, 7, 0x00b0, 0x10, 15, 1),
++	PIN_FIELD_BASE(94, 94, 3, 0x00c0, 0x10, 12, 1),
++	PIN_FIELD_BASE(95, 95, 3, 0x00c0, 0x10, 13, 1),
++	PIN_FIELD_BASE(96, 96, 3, 0x00c0, 0x10, 14, 1),
++	PIN_FIELD_BASE(97, 97, 3, 0x00c0, 0x10, 15, 1),
++	PIN_FIELD_BASE(98, 98, 3, 0x00c0, 0x10, 16, 1),
++	PIN_FIELD_BASE(99, 99, 3, 0x00c0, 0x10, 17, 1),
++	PIN_FIELD_BASE(100, 100, 3, 0x00c0, 0x10, 18, 1),
++	PIN_FIELD_BASE(101, 101, 3, 0x00c0, 0x10, 19, 1),
++	PIN_FIELD_BASE(102, 102, 3, 0x00c0, 0x10, 20, 1),
++	PIN_FIELD_BASE(103, 103, 3, 0x00c0, 0x10, 21, 1),
++	PIN_FIELD_BASE(104, 104, 3, 0x00c0, 0x10, 22, 1),
++	PIN_FIELD_BASE(105, 105, 3, 0x00c0, 0x10, 23, 1),
++	PIN_FIELD_BASE(106, 106, 8, 0x0080, 0x10, 8, 1),
++	PIN_FIELD_BASE(107, 107, 8, 0x0080, 0x10, 9, 1),
++	PIN_FIELD_BASE(108, 108, 8, 0x0080, 0x10, 10, 1),
++	PIN_FIELD_BASE(109, 109, 8, 0x0080, 0x10, 11, 1),
++	PIN_FIELD_BASE(110, 110, 8, 0x0080, 0x10, 12, 1),
++	PIN_FIELD_BASE(111, 111, 8, 0x0080, 0x10, 13, 1),
++	PIN_FIELD_BASE(112, 112, 5, 0x00a0, 0x10, 5, 1),
++	PIN_FIELD_BASE(113, 113, 5, 0x00a0, 0x10, 6, 1),
++	PIN_FIELD_BASE(114, 114, 5, 0x00a0, 0x10, 7, 1),
++	PIN_FIELD_BASE(115, 115, 5, 0x00a0, 0x10, 8, 1),
++	PIN_FIELD_BASE(116, 116, 5, 0x00a0, 0x10, 9, 1),
++	PIN_FIELD_BASE(125, 125, 4, 0x00a0, 0x10, 8, 1),
++	PIN_FIELD_BASE(130, 130, 4, 0x00a0, 0x10, 9, 1),
++	PIN_FIELD_BASE(131, 131, 4, 0x00a0, 0x10, 10, 1),
++	PIN_FIELD_BASE(132, 132, 4, 0x00a0, 0x10, 11, 1),
++	PIN_FIELD_BASE(133, 133, 4, 0x00a0, 0x10, 12, 1),
++	PIN_FIELD_BASE(138, 138, 3, 0x00c0, 0x10, 0, 1),
++	PIN_FIELD_BASE(139, 139, 3, 0x00c0, 0x10, 1, 1),
++	PIN_FIELD_BASE(140, 140, 3, 0x00c0, 0x10, 2, 1),
++	PIN_FIELD_BASE(141, 141, 3, 0x00c0, 0x10, 3, 1),
++	PIN_FIELD_BASE(142, 142, 3, 0x00c0, 0x10, 4, 1),
++	PIN_FIELD_BASE(143, 143, 3, 0x00c0, 0x10, 5, 1),
++	PIN_FIELD_BASE(144, 144, 3, 0x00c0, 0x10, 6, 1),
++	PIN_FIELD_BASE(145, 145, 3, 0x00c0, 0x10, 7, 1),
++	PIN_FIELD_BASE(146, 146, 3, 0x00c0, 0x10, 8, 1),
++	PIN_FIELD_BASE(147, 147, 3, 0x00c0, 0x10, 9, 1),
++	PIN_FIELD_BASE(148, 148, 3, 0x00c0, 0x10, 10, 1),
++	PIN_FIELD_BASE(149, 149, 3, 0x00c0, 0x10, 11, 1),
++	PIN_FIELD_BASE(150, 150, 4, 0x00a0, 0x10, 13, 1),
++	PIN_FIELD_BASE(151, 151, 4, 0x00a0, 0x10, 18, 1),
++	PIN_FIELD_BASE(152, 152, 4, 0x00a0, 0x10, 17, 1),
++	PIN_FIELD_BASE(153, 153, 4, 0x00a0, 0x10, 16, 1),
++	PIN_FIELD_BASE(154, 154, 4, 0x00a0, 0x10, 14, 1),
++	PIN_FIELD_BASE(155, 155, 4, 0x00a0, 0x10, 15, 1),
++	PIN_FIELD_BASE(156, 156, 4, 0x00a0, 0x10, 0, 1),
++	PIN_FIELD_BASE(157, 157, 4, 0x00a0, 0x10, 1, 1),
++	PIN_FIELD_BASE(158, 158, 4, 0x00a0, 0x10, 2, 1),
++	PIN_FIELD_BASE(159, 159, 4, 0x00a0, 0x10, 3, 1),
++	PIN_FIELD_BASE(160, 160, 4, 0x00a0, 0x10, 4, 1),
++	PIN_FIELD_BASE(161, 161, 4, 0x00a0, 0x10, 5, 1),
++	PIN_FIELD_BASE(162, 162, 4, 0x00a0, 0x10, 6, 1),
++	PIN_FIELD_BASE(163, 163, 4, 0x00a0, 0x10, 7, 1),
++	PIN_FIELD_BASE(164, 164, 5, 0x00a0, 0x10, 2, 1),
++	PIN_FIELD_BASE(167, 167, 5, 0x00a0, 0x10, 0, 1),
++	PIN_FIELD_BASE(168, 168, 5, 0x00a0, 0x10, 3, 1),
++	PIN_FIELD_BASE(169, 169, 5, 0x00a0, 0x10, 4, 1),
++	PIN_FIELD_BASE(170, 170, 5, 0x00a0, 0x10, 1, 1),
++	PIN_FIELD_BASE(171, 171, 6, 0x0080, 0x10, 0, 1),
++	PIN_FIELD_BASE(172, 172, 6, 0x0080, 0x10, 1, 1),
++	PIN_FIELD_BASE(173, 173, 6, 0x0080, 0x10, 2, 1),
++	PIN_FIELD_BASE(174, 174, 6, 0x0080, 0x10, 3, 1),
++	PIN_FIELD_BASE(175, 175, 6, 0x0080, 0x10, 4, 1),
++	PIN_FIELD_BASE(176, 176, 6, 0x0080, 0x10, 5, 1),
++	PIN_FIELD_BASE(177, 177, 6, 0x0080, 0x10, 6, 1),
++	PIN_FIELD_BASE(178, 178, 6, 0x0080, 0x10, 7, 1),
++	PIN_FIELD_BASE(179, 179, 6, 0x0080, 0x10, 8, 1),
++	PIN_FIELD_BASE(180, 180, 6, 0x0080, 0x10, 9, 1),
++};
++
++static const struct mtk_pin_field_calc mt8901_pin_r0_range[] = {
++	PIN_FIELD_BASE(0, 0, 8, 0x0090, 0x10, 0, 1),
++	PIN_FIELD_BASE(1, 1, 8, 0x0090, 0x10, 1, 1),
++	PIN_FIELD_BASE(2, 2, 8, 0x0090, 0x10, 2, 1),
++	PIN_FIELD_BASE(3, 3, 8, 0x0090, 0x10, 3, 1),
++	PIN_FIELD_BASE(4, 4, 8, 0x0090, 0x10, 4, 1),
++	PIN_FIELD_BASE(5, 5, 8, 0x0090, 0x10, 5, 1),
++	PIN_FIELD_BASE(6, 6, 8, 0x0090, 0x10, 6, 1),
++	PIN_FIELD_BASE(7, 7, 8, 0x0090, 0x10, 7, 1),
++	PIN_FIELD_BASE(14, 14, 1, 0x00e0, 0x10, 14, 1),
++	PIN_FIELD_BASE(15, 15, 1, 0x00e0, 0x10, 16, 1),
++	PIN_FIELD_BASE(16, 16, 1, 0x00e0, 0x10, 17, 1),
++	PIN_FIELD_BASE(19, 19, 1, 0x00e0, 0x10, 21, 1),
++	PIN_FIELD_BASE(20, 20, 1, 0x00e0, 0x10, 22, 1),
++	PIN_FIELD_BASE(21, 21, 1, 0x00e0, 0x10, 20, 1),
++	PIN_FIELD_BASE(22, 22, 1, 0x00e0, 0x10, 19, 1),
++	PIN_FIELD_BASE(23, 23, 1, 0x00e0, 0x10, 0, 1),
++	PIN_FIELD_BASE(24, 24, 1, 0x00e0, 0x10, 1, 1),
++	PIN_FIELD_BASE(25, 25, 1, 0x00e0, 0x10, 2, 1),
++	PIN_FIELD_BASE(26, 26, 1, 0x00e0, 0x10, 3, 1),
++	PIN_FIELD_BASE(27, 27, 1, 0x00e0, 0x10, 4, 1),
++	PIN_FIELD_BASE(28, 28, 1, 0x00e0, 0x10, 5, 1),
++	PIN_FIELD_BASE(29, 29, 1, 0x00e0, 0x10, 6, 1),
++	PIN_FIELD_BASE(30, 30, 1, 0x00e0, 0x10, 7, 1),
++	PIN_FIELD_BASE(31, 31, 1, 0x00e0, 0x10, 8, 1),
++	PIN_FIELD_BASE(32, 32, 9, 0x00c0, 0x10, 0, 1),
++	PIN_FIELD_BASE(33, 33, 1, 0x00e0, 0x10, 9, 1),
++	PIN_FIELD_BASE(34, 34, 1, 0x00e0, 0x10, 10, 1),
++	PIN_FIELD_BASE(35, 35, 1, 0x00e0, 0x10, 11, 1),
++	PIN_FIELD_BASE(36, 36, 9, 0x00c0, 0x10, 6, 1),
++	PIN_FIELD_BASE(37, 37, 2, 0x00d0, 0x10, 10, 1),
++	PIN_FIELD_BASE(38, 38, 2, 0x00d0, 0x10, 11, 1),
++	PIN_FIELD_BASE(39, 39, 1, 0x00e0, 0x10, 12, 1),
++	PIN_FIELD_BASE(40, 40, 2, 0x00d0, 0x10, 0, 1),
++	PIN_FIELD_BASE(41, 41, 2, 0x00d0, 0x10, 1, 1),
++	PIN_FIELD_BASE(42, 42, 2, 0x00d0, 0x10, 2, 1),
++	PIN_FIELD_BASE(43, 43, 2, 0x00d0, 0x10, 3, 1),
++	PIN_FIELD_BASE(44, 44, 2, 0x00d0, 0x10, 4, 1),
++	PIN_FIELD_BASE(45, 45, 2, 0x00d0, 0x10, 5, 1),
++	PIN_FIELD_BASE(46, 46, 1, 0x00e0, 0x10, 13, 1),
++	PIN_FIELD_BASE(47, 47, 1, 0x00e0, 0x10, 15, 1),
++	PIN_FIELD_BASE(48, 48, 2, 0x00d0, 0x10, 6, 1),
++	PIN_FIELD_BASE(49, 49, 2, 0x00d0, 0x10, 7, 1),
++	PIN_FIELD_BASE(50, 50, 2, 0x00d0, 0x10, 8, 1),
++	PIN_FIELD_BASE(51, 51, 2, 0x00d0, 0x10, 9, 1),
++	PIN_FIELD_BASE(58, 58, 1, 0x00e0, 0x10, 18, 1),
++	PIN_FIELD_BASE(62, 62, 9, 0x00c0, 0x10, 1, 1),
++	PIN_FIELD_BASE(63, 63, 9, 0x00c0, 0x10, 2, 1),
++	PIN_FIELD_BASE(64, 64, 9, 0x00c0, 0x10, 3, 1),
++	PIN_FIELD_BASE(65, 65, 9, 0x00c0, 0x10, 4, 1),
++	PIN_FIELD_BASE(68, 68, 9, 0x00c0, 0x10, 5, 1),
++	PIN_FIELD_BASE(74, 74, 7, 0x00d0, 0x10, 0, 1),
++	PIN_FIELD_BASE(75, 75, 7, 0x00d0, 0x10, 1, 1),
++	PIN_FIELD_BASE(76, 76, 7, 0x00d0, 0x10, 2, 1),
++	PIN_FIELD_BASE(77, 77, 7, 0x00d0, 0x10, 3, 1),
++	PIN_FIELD_BASE(78, 78, 7, 0x00d0, 0x10, 4, 1),
++	PIN_FIELD_BASE(79, 79, 7, 0x00d0, 0x10, 5, 1),
++	PIN_FIELD_BASE(80, 80, 7, 0x00d0, 0x10, 6, 1),
++	PIN_FIELD_BASE(81, 81, 7, 0x00d0, 0x10, 7, 1),
++	PIN_FIELD_BASE(82, 82, 7, 0x00d0, 0x10, 8, 1),
++	PIN_FIELD_BASE(83, 83, 7, 0x00d0, 0x10, 9, 1),
++	PIN_FIELD_BASE(84, 84, 7, 0x00d0, 0x10, 10, 1),
++	PIN_FIELD_BASE(85, 85, 7, 0x00d0, 0x10, 11, 1),
++	PIN_FIELD_BASE(86, 86, 7, 0x00d0, 0x10, 12, 1),
++	PIN_FIELD_BASE(87, 87, 7, 0x00d0, 0x10, 13, 1),
++	PIN_FIELD_BASE(90, 90, 7, 0x00d0, 0x10, 14, 1),
++	PIN_FIELD_BASE(91, 91, 7, 0x00d0, 0x10, 15, 1),
++	PIN_FIELD_BASE(94, 94, 3, 0x00e0, 0x10, 12, 1),
++	PIN_FIELD_BASE(95, 95, 3, 0x00e0, 0x10, 13, 1),
++	PIN_FIELD_BASE(96, 96, 3, 0x00e0, 0x10, 14, 1),
++	PIN_FIELD_BASE(97, 97, 3, 0x00e0, 0x10, 15, 1),
++	PIN_FIELD_BASE(98, 98, 3, 0x00e0, 0x10, 16, 1),
++	PIN_FIELD_BASE(99, 99, 3, 0x00e0, 0x10, 17, 1),
++	PIN_FIELD_BASE(100, 100, 3, 0x00e0, 0x10, 18, 1),
++	PIN_FIELD_BASE(101, 101, 3, 0x00e0, 0x10, 19, 1),
++	PIN_FIELD_BASE(102, 102, 3, 0x00e0, 0x10, 20, 1),
++	PIN_FIELD_BASE(103, 103, 3, 0x00e0, 0x10, 21, 1),
++	PIN_FIELD_BASE(104, 104, 3, 0x00e0, 0x10, 22, 1),
++	PIN_FIELD_BASE(105, 105, 3, 0x00e0, 0x10, 23, 1),
++	PIN_FIELD_BASE(106, 106, 8, 0x0090, 0x10, 8, 1),
++	PIN_FIELD_BASE(107, 107, 8, 0x0090, 0x10, 9, 1),
++	PIN_FIELD_BASE(108, 108, 8, 0x0090, 0x10, 10, 1),
++	PIN_FIELD_BASE(109, 109, 8, 0x0090, 0x10, 11, 1),
++	PIN_FIELD_BASE(110, 110, 8, 0x0090, 0x10, 12, 1),
++	PIN_FIELD_BASE(111, 111, 8, 0x0090, 0x10, 13, 1),
++	PIN_FIELD_BASE(112, 112, 5, 0x00c0, 0x10, 5, 1),
++	PIN_FIELD_BASE(113, 113, 5, 0x00c0, 0x10, 6, 1),
++	PIN_FIELD_BASE(114, 114, 5, 0x00c0, 0x10, 7, 1),
++	PIN_FIELD_BASE(115, 115, 5, 0x00c0, 0x10, 8, 1),
++	PIN_FIELD_BASE(116, 116, 5, 0x00c0, 0x10, 9, 1),
++	PIN_FIELD_BASE(125, 125, 4, 0x00c0, 0x10, 8, 1),
++	PIN_FIELD_BASE(130, 130, 4, 0x00c0, 0x10, 9, 1),
++	PIN_FIELD_BASE(131, 131, 4, 0x00c0, 0x10, 10, 1),
++	PIN_FIELD_BASE(132, 132, 4, 0x00c0, 0x10, 11, 1),
++	PIN_FIELD_BASE(133, 133, 4, 0x00c0, 0x10, 12, 1),
++	PIN_FIELD_BASE(138, 138, 3, 0x00e0, 0x10, 0, 1),
++	PIN_FIELD_BASE(139, 139, 3, 0x00e0, 0x10, 1, 1),
++	PIN_FIELD_BASE(140, 140, 3, 0x00e0, 0x10, 2, 1),
++	PIN_FIELD_BASE(141, 141, 3, 0x00e0, 0x10, 3, 1),
++	PIN_FIELD_BASE(142, 142, 3, 0x00e0, 0x10, 4, 1),
++	PIN_FIELD_BASE(143, 143, 3, 0x00e0, 0x10, 5, 1),
++	PIN_FIELD_BASE(144, 144, 3, 0x00e0, 0x10, 6, 1),
++	PIN_FIELD_BASE(145, 145, 3, 0x00e0, 0x10, 7, 1),
++	PIN_FIELD_BASE(146, 146, 3, 0x00e0, 0x10, 8, 1),
++	PIN_FIELD_BASE(147, 147, 3, 0x00e0, 0x10, 9, 1),
++	PIN_FIELD_BASE(148, 148, 3, 0x00e0, 0x10, 10, 1),
++	PIN_FIELD_BASE(149, 149, 3, 0x00e0, 0x10, 11, 1),
++	PIN_FIELD_BASE(150, 150, 4, 0x00c0, 0x10, 13, 1),
++	PIN_FIELD_BASE(151, 151, 4, 0x00c0, 0x10, 18, 1),
++	PIN_FIELD_BASE(152, 152, 4, 0x00c0, 0x10, 17, 1),
++	PIN_FIELD_BASE(153, 153, 4, 0x00c0, 0x10, 16, 1),
++	PIN_FIELD_BASE(154, 154, 4, 0x00c0, 0x10, 14, 1),
++	PIN_FIELD_BASE(155, 155, 4, 0x00c0, 0x10, 15, 1),
++	PIN_FIELD_BASE(156, 156, 4, 0x00c0, 0x10, 0, 1),
++	PIN_FIELD_BASE(157, 157, 4, 0x00c0, 0x10, 1, 1),
++	PIN_FIELD_BASE(158, 158, 4, 0x00c0, 0x10, 2, 1),
++	PIN_FIELD_BASE(159, 159, 4, 0x00c0, 0x10, 3, 1),
++	PIN_FIELD_BASE(160, 160, 4, 0x00c0, 0x10, 4, 1),
++	PIN_FIELD_BASE(161, 161, 4, 0x00c0, 0x10, 5, 1),
++	PIN_FIELD_BASE(162, 162, 4, 0x00c0, 0x10, 6, 1),
++	PIN_FIELD_BASE(163, 163, 4, 0x00c0, 0x10, 7, 1),
++	PIN_FIELD_BASE(164, 164, 5, 0x00c0, 0x10, 2, 1),
++	PIN_FIELD_BASE(167, 167, 5, 0x00c0, 0x10, 0, 1),
++	PIN_FIELD_BASE(168, 168, 5, 0x00c0, 0x10, 3, 1),
++	PIN_FIELD_BASE(169, 169, 5, 0x00c0, 0x10, 4, 1),
++	PIN_FIELD_BASE(170, 170, 5, 0x00c0, 0x10, 1, 1),
++	PIN_FIELD_BASE(171, 171, 6, 0x0090, 0x10, 0, 1),
++	PIN_FIELD_BASE(172, 172, 6, 0x0090, 0x10, 1, 1),
++	PIN_FIELD_BASE(173, 173, 6, 0x0090, 0x10, 2, 1),
++	PIN_FIELD_BASE(174, 174, 6, 0x0090, 0x10, 3, 1),
++	PIN_FIELD_BASE(175, 175, 6, 0x0090, 0x10, 4, 1),
++	PIN_FIELD_BASE(176, 176, 6, 0x0090, 0x10, 5, 1),
++	PIN_FIELD_BASE(177, 177, 6, 0x0090, 0x10, 6, 1),
++	PIN_FIELD_BASE(178, 178, 6, 0x0090, 0x10, 7, 1),
++	PIN_FIELD_BASE(179, 179, 6, 0x0090, 0x10, 8, 1),
++	PIN_FIELD_BASE(180, 180, 6, 0x0090, 0x10, 9, 1),
++};
++
++static const struct mtk_pin_field_calc mt8901_pin_r1_range[] = {
++	PIN_FIELD_BASE(0, 0, 8, 0x00a0, 0x10, 0, 1),
++	PIN_FIELD_BASE(1, 1, 8, 0x00a0, 0x10, 1, 1),
++	PIN_FIELD_BASE(2, 2, 8, 0x00a0, 0x10, 2, 1),
++	PIN_FIELD_BASE(3, 3, 8, 0x00a0, 0x10, 3, 1),
++	PIN_FIELD_BASE(4, 4, 8, 0x00a0, 0x10, 4, 1),
++	PIN_FIELD_BASE(5, 5, 8, 0x00a0, 0x10, 5, 1),
++	PIN_FIELD_BASE(6, 6, 8, 0x00a0, 0x10, 6, 1),
++	PIN_FIELD_BASE(7, 7, 8, 0x00a0, 0x10, 7, 1),
++	PIN_FIELD_BASE(14, 14, 1, 0x00f0, 0x10, 14, 1),
++	PIN_FIELD_BASE(15, 15, 1, 0x00f0, 0x10, 16, 1),
++	PIN_FIELD_BASE(16, 16, 1, 0x00f0, 0x10, 17, 1),
++	PIN_FIELD_BASE(19, 19, 1, 0x00f0, 0x10, 21, 1),
++	PIN_FIELD_BASE(20, 20, 1, 0x00f0, 0x10, 22, 1),
++	PIN_FIELD_BASE(21, 21, 1, 0x00f0, 0x10, 20, 1),
++	PIN_FIELD_BASE(22, 22, 1, 0x00f0, 0x10, 19, 1),
++	PIN_FIELD_BASE(23, 23, 1, 0x00f0, 0x10, 0, 1),
++	PIN_FIELD_BASE(24, 24, 1, 0x00f0, 0x10, 1, 1),
++	PIN_FIELD_BASE(25, 25, 1, 0x00f0, 0x10, 2, 1),
++	PIN_FIELD_BASE(26, 26, 1, 0x00f0, 0x10, 3, 1),
++	PIN_FIELD_BASE(27, 27, 1, 0x00f0, 0x10, 4, 1),
++	PIN_FIELD_BASE(28, 28, 1, 0x00f0, 0x10, 5, 1),
++	PIN_FIELD_BASE(29, 29, 1, 0x00f0, 0x10, 6, 1),
++	PIN_FIELD_BASE(30, 30, 1, 0x00f0, 0x10, 7, 1),
++	PIN_FIELD_BASE(31, 31, 1, 0x00f0, 0x10, 8, 1),
++	PIN_FIELD_BASE(32, 32, 9, 0x00d0, 0x10, 0, 1),
++	PIN_FIELD_BASE(33, 33, 1, 0x00f0, 0x10, 9, 1),
++	PIN_FIELD_BASE(34, 34, 1, 0x00f0, 0x10, 10, 1),
++	PIN_FIELD_BASE(35, 35, 1, 0x00f0, 0x10, 11, 1),
++	PIN_FIELD_BASE(36, 36, 9, 0x00d0, 0x10, 6, 1),
++	PIN_FIELD_BASE(37, 37, 2, 0x00e0, 0x10, 10, 1),
++	PIN_FIELD_BASE(38, 38, 2, 0x00e0, 0x10, 11, 1),
++	PIN_FIELD_BASE(39, 39, 1, 0x00f0, 0x10, 12, 1),
++	PIN_FIELD_BASE(40, 40, 2, 0x00e0, 0x10, 0, 1),
++	PIN_FIELD_BASE(41, 41, 2, 0x00e0, 0x10, 1, 1),
++	PIN_FIELD_BASE(42, 42, 2, 0x00e0, 0x10, 2, 1),
++	PIN_FIELD_BASE(43, 43, 2, 0x00e0, 0x10, 3, 1),
++	PIN_FIELD_BASE(44, 44, 2, 0x00e0, 0x10, 4, 1),
++	PIN_FIELD_BASE(45, 45, 2, 0x00e0, 0x10, 5, 1),
++	PIN_FIELD_BASE(46, 46, 1, 0x00f0, 0x10, 13, 1),
++	PIN_FIELD_BASE(47, 47, 1, 0x00f0, 0x10, 15, 1),
++	PIN_FIELD_BASE(48, 48, 2, 0x00e0, 0x10, 6, 1),
++	PIN_FIELD_BASE(49, 49, 2, 0x00e0, 0x10, 7, 1),
++	PIN_FIELD_BASE(50, 50, 2, 0x00e0, 0x10, 8, 1),
++	PIN_FIELD_BASE(51, 51, 2, 0x00e0, 0x10, 9, 1),
++	PIN_FIELD_BASE(58, 58, 1, 0x00f0, 0x10, 18, 1),
++	PIN_FIELD_BASE(62, 62, 9, 0x00d0, 0x10, 1, 1),
++	PIN_FIELD_BASE(63, 63, 9, 0x00d0, 0x10, 2, 1),
++	PIN_FIELD_BASE(64, 64, 9, 0x00d0, 0x10, 3, 1),
++	PIN_FIELD_BASE(65, 65, 9, 0x00d0, 0x10, 4, 1),
++	PIN_FIELD_BASE(68, 68, 9, 0x00d0, 0x10, 5, 1),
++	PIN_FIELD_BASE(74, 74, 7, 0x00e0, 0x10, 0, 1),
++	PIN_FIELD_BASE(75, 75, 7, 0x00e0, 0x10, 1, 1),
++	PIN_FIELD_BASE(76, 76, 7, 0x00e0, 0x10, 2, 1),
++	PIN_FIELD_BASE(77, 77, 7, 0x00e0, 0x10, 3, 1),
++	PIN_FIELD_BASE(78, 78, 7, 0x00e0, 0x10, 4, 1),
++	PIN_FIELD_BASE(79, 79, 7, 0x00e0, 0x10, 5, 1),
++	PIN_FIELD_BASE(80, 80, 7, 0x00e0, 0x10, 6, 1),
++	PIN_FIELD_BASE(81, 81, 7, 0x00e0, 0x10, 7, 1),
++	PIN_FIELD_BASE(82, 82, 7, 0x00e0, 0x10, 8, 1),
++	PIN_FIELD_BASE(83, 83, 7, 0x00e0, 0x10, 9, 1),
++	PIN_FIELD_BASE(84, 84, 7, 0x00e0, 0x10, 10, 1),
++	PIN_FIELD_BASE(85, 85, 7, 0x00e0, 0x10, 11, 1),
++	PIN_FIELD_BASE(86, 86, 7, 0x00e0, 0x10, 12, 1),
++	PIN_FIELD_BASE(87, 87, 7, 0x00e0, 0x10, 13, 1),
++	PIN_FIELD_BASE(90, 90, 7, 0x00e0, 0x10, 14, 1),
++	PIN_FIELD_BASE(91, 91, 7, 0x00e0, 0x10, 15, 1),
++	PIN_FIELD_BASE(94, 94, 3, 0x00f0, 0x10, 12, 1),
++	PIN_FIELD_BASE(95, 95, 3, 0x00f0, 0x10, 13, 1),
++	PIN_FIELD_BASE(96, 96, 3, 0x00f0, 0x10, 14, 1),
++	PIN_FIELD_BASE(97, 97, 3, 0x00f0, 0x10, 15, 1),
++	PIN_FIELD_BASE(98, 98, 3, 0x00f0, 0x10, 16, 1),
++	PIN_FIELD_BASE(99, 99, 3, 0x00f0, 0x10, 17, 1),
++	PIN_FIELD_BASE(100, 100, 3, 0x00f0, 0x10, 18, 1),
++	PIN_FIELD_BASE(101, 101, 3, 0x00f0, 0x10, 19, 1),
++	PIN_FIELD_BASE(102, 102, 3, 0x00f0, 0x10, 20, 1),
++	PIN_FIELD_BASE(103, 103, 3, 0x00f0, 0x10, 21, 1),
++	PIN_FIELD_BASE(104, 104, 3, 0x00f0, 0x10, 22, 1),
++	PIN_FIELD_BASE(105, 105, 3, 0x00f0, 0x10, 23, 1),
++	PIN_FIELD_BASE(106, 106, 8, 0x00a0, 0x10, 8, 1),
++	PIN_FIELD_BASE(107, 107, 8, 0x00a0, 0x10, 9, 1),
++	PIN_FIELD_BASE(108, 108, 8, 0x00a0, 0x10, 10, 1),
++	PIN_FIELD_BASE(109, 109, 8, 0x00a0, 0x10, 11, 1),
++	PIN_FIELD_BASE(110, 110, 8, 0x00a0, 0x10, 12, 1),
++	PIN_FIELD_BASE(111, 111, 8, 0x00a0, 0x10, 13, 1),
++	PIN_FIELD_BASE(112, 112, 5, 0x00d0, 0x10, 5, 1),
++	PIN_FIELD_BASE(113, 113, 5, 0x00d0, 0x10, 6, 1),
++	PIN_FIELD_BASE(114, 114, 5, 0x00d0, 0x10, 7, 1),
++	PIN_FIELD_BASE(115, 115, 5, 0x00d0, 0x10, 8, 1),
++	PIN_FIELD_BASE(116, 116, 5, 0x00d0, 0x10, 9, 1),
++	PIN_FIELD_BASE(125, 125, 4, 0x00d0, 0x10, 8, 1),
++	PIN_FIELD_BASE(130, 130, 4, 0x00d0, 0x10, 9, 1),
++	PIN_FIELD_BASE(131, 131, 4, 0x00d0, 0x10, 10, 1),
++	PIN_FIELD_BASE(132, 132, 4, 0x00d0, 0x10, 11, 1),
++	PIN_FIELD_BASE(133, 133, 4, 0x00d0, 0x10, 12, 1),
++	PIN_FIELD_BASE(138, 138, 3, 0x00f0, 0x10, 0, 1),
++	PIN_FIELD_BASE(139, 139, 3, 0x00f0, 0x10, 1, 1),
++	PIN_FIELD_BASE(140, 140, 3, 0x00f0, 0x10, 2, 1),
++	PIN_FIELD_BASE(141, 141, 3, 0x00f0, 0x10, 3, 1),
++	PIN_FIELD_BASE(142, 142, 3, 0x00f0, 0x10, 4, 1),
++	PIN_FIELD_BASE(143, 143, 3, 0x00f0, 0x10, 5, 1),
++	PIN_FIELD_BASE(144, 144, 3, 0x00f0, 0x10, 6, 1),
++	PIN_FIELD_BASE(145, 145, 3, 0x00f0, 0x10, 7, 1),
++	PIN_FIELD_BASE(146, 146, 3, 0x00f0, 0x10, 8, 1),
++	PIN_FIELD_BASE(147, 147, 3, 0x00f0, 0x10, 9, 1),
++	PIN_FIELD_BASE(148, 148, 3, 0x00f0, 0x10, 10, 1),
++	PIN_FIELD_BASE(149, 149, 3, 0x00f0, 0x10, 11, 1),
++	PIN_FIELD_BASE(150, 150, 4, 0x00d0, 0x10, 13, 1),
++	PIN_FIELD_BASE(151, 151, 4, 0x00d0, 0x10, 18, 1),
++	PIN_FIELD_BASE(152, 152, 4, 0x00d0, 0x10, 17, 1),
++	PIN_FIELD_BASE(153, 153, 4, 0x00d0, 0x10, 16, 1),
++	PIN_FIELD_BASE(154, 154, 4, 0x00d0, 0x10, 14, 1),
++	PIN_FIELD_BASE(155, 155, 4, 0x00d0, 0x10, 15, 1),
++	PIN_FIELD_BASE(156, 156, 4, 0x00d0, 0x10, 0, 1),
++	PIN_FIELD_BASE(157, 157, 4, 0x00d0, 0x10, 1, 1),
++	PIN_FIELD_BASE(158, 158, 4, 0x00d0, 0x10, 2, 1),
++	PIN_FIELD_BASE(159, 159, 4, 0x00d0, 0x10, 3, 1),
++	PIN_FIELD_BASE(160, 160, 4, 0x00d0, 0x10, 4, 1),
++	PIN_FIELD_BASE(161, 161, 4, 0x00d0, 0x10, 5, 1),
++	PIN_FIELD_BASE(162, 162, 4, 0x00d0, 0x10, 6, 1),
++	PIN_FIELD_BASE(163, 163, 4, 0x00d0, 0x10, 7, 1),
++	PIN_FIELD_BASE(164, 164, 5, 0x00d0, 0x10, 2, 1),
++	PIN_FIELD_BASE(167, 167, 5, 0x00d0, 0x10, 0, 1),
++	PIN_FIELD_BASE(168, 168, 5, 0x00d0, 0x10, 3, 1),
++	PIN_FIELD_BASE(169, 169, 5, 0x00d0, 0x10, 4, 1),
++	PIN_FIELD_BASE(170, 170, 5, 0x00d0, 0x10, 1, 1),
++	PIN_FIELD_BASE(171, 171, 6, 0x00a0, 0x10, 0, 1),
++	PIN_FIELD_BASE(172, 172, 6, 0x00a0, 0x10, 1, 1),
++	PIN_FIELD_BASE(173, 173, 6, 0x00a0, 0x10, 2, 1),
++	PIN_FIELD_BASE(174, 174, 6, 0x00a0, 0x10, 3, 1),
++	PIN_FIELD_BASE(175, 175, 6, 0x00a0, 0x10, 4, 1),
++	PIN_FIELD_BASE(176, 176, 6, 0x00a0, 0x10, 5, 1),
++	PIN_FIELD_BASE(177, 177, 6, 0x00a0, 0x10, 6, 1),
++	PIN_FIELD_BASE(178, 178, 6, 0x00a0, 0x10, 7, 1),
++	PIN_FIELD_BASE(179, 179, 6, 0x00a0, 0x10, 8, 1),
++	PIN_FIELD_BASE(180, 180, 6, 0x00a0, 0x10, 9, 1),
++};
++
++static const struct mtk_pin_field_calc mt8901_pin_pu_range[] = {
++	PIN_FIELD_BASE(8, 8, 2, 0x00c0, 0x10, 3, 1),
++	PIN_FIELD_BASE(9, 9, 2, 0x00c0, 0x10, 4, 1),
++	PIN_FIELD_BASE(10, 10, 2, 0x00c0, 0x10, 5, 1),
++	PIN_FIELD_BASE(11, 11, 2, 0x00c0, 0x10, 6, 1),
++	PIN_FIELD_BASE(12, 12, 1, 0x00d0, 0x10, 0, 1),
++	PIN_FIELD_BASE(13, 13, 1, 0x00d0, 0x10, 1, 1),
++	PIN_FIELD_BASE(17, 17, 1, 0x00d0, 0x10, 2, 1),
++	PIN_FIELD_BASE(18, 18, 1, 0x00d0, 0x10, 3, 1),
++	PIN_FIELD_BASE(52, 52, 2, 0x00c0, 0x10, 1, 1),
++	PIN_FIELD_BASE(53, 53, 2, 0x00c0, 0x10, 2, 1),
++	PIN_FIELD_BASE(54, 54, 5, 0x00b0, 0x10, 8, 1),
++	PIN_FIELD_BASE(55, 55, 5, 0x00b0, 0x10, 9, 1),
++	PIN_FIELD_BASE(56, 56, 1, 0x00d0, 0x10, 4, 1),
++	PIN_FIELD_BASE(57, 57, 1, 0x00d0, 0x10, 5, 1),
++	PIN_FIELD_BASE(59, 59, 2, 0x00c0, 0x10, 0, 1),
++	PIN_FIELD_BASE(60, 60, 9, 0x00b0, 0x10, 0, 1),
++	PIN_FIELD_BASE(61, 61, 9, 0x00b0, 0x10, 1, 1),
++	PIN_FIELD_BASE(66, 66, 5, 0x00b0, 0x10, 0, 1),
++	PIN_FIELD_BASE(67, 67, 5, 0x00b0, 0x10, 1, 1),
++	PIN_FIELD_BASE(69, 69, 7, 0x00c0, 0x10, 0, 1),
++	PIN_FIELD_BASE(70, 70, 7, 0x00c0, 0x10, 1, 1),
++	PIN_FIELD_BASE(71, 71, 7, 0x00c0, 0x10, 2, 1),
++	PIN_FIELD_BASE(72, 72, 7, 0x00c0, 0x10, 3, 1),
++	PIN_FIELD_BASE(73, 73, 7, 0x00c0, 0x10, 4, 1),
++	PIN_FIELD_BASE(88, 88, 7, 0x00c0, 0x10, 5, 1),
++	PIN_FIELD_BASE(89, 89, 7, 0x00c0, 0x10, 6, 1),
++	PIN_FIELD_BASE(92, 92, 3, 0x00d0, 0x10, 4, 1),
++	PIN_FIELD_BASE(93, 93, 3, 0x00d0, 0x10, 5, 1),
++	PIN_FIELD_BASE(117, 117, 4, 0x00b0, 0x10, 0, 1),
++	PIN_FIELD_BASE(118, 118, 4, 0x00b0, 0x10, 1, 1),
++	PIN_FIELD_BASE(119, 119, 4, 0x00b0, 0x10, 2, 1),
++	PIN_FIELD_BASE(120, 120, 4, 0x00b0, 0x10, 3, 1),
++	PIN_FIELD_BASE(121, 121, 4, 0x00b0, 0x10, 4, 1),
++	PIN_FIELD_BASE(122, 122, 4, 0x00b0, 0x10, 5, 1),
++	PIN_FIELD_BASE(123, 123, 4, 0x00b0, 0x10, 6, 1),
++	PIN_FIELD_BASE(124, 124, 4, 0x00b0, 0x10, 7, 1),
++	PIN_FIELD_BASE(126, 126, 5, 0x00b0, 0x10, 4, 1),
++	PIN_FIELD_BASE(127, 127, 5, 0x00b0, 0x10, 5, 1),
++	PIN_FIELD_BASE(128, 128, 5, 0x00b0, 0x10, 6, 1),
++	PIN_FIELD_BASE(129, 129, 5, 0x00b0, 0x10, 7, 1),
++	PIN_FIELD_BASE(134, 134, 3, 0x00d0, 0x10, 0, 1),
++	PIN_FIELD_BASE(135, 135, 3, 0x00d0, 0x10, 1, 1),
++	PIN_FIELD_BASE(136, 136, 3, 0x00d0, 0x10, 2, 1),
++	PIN_FIELD_BASE(137, 137, 3, 0x00d0, 0x10, 3, 1),
++	PIN_FIELD_BASE(165, 165, 5, 0x00b0, 0x10, 2, 1),
++	PIN_FIELD_BASE(166, 166, 5, 0x00b0, 0x10, 3, 1),
++	PIN_FIELD_BASE(181, 181, 10, 0x0060, 0x10, 0, 1),
++};
++
++static const struct mtk_pin_field_calc mt8901_pin_pd_range[] = {
++	PIN_FIELD_BASE(8, 8, 2, 0x00a0, 0x10, 3, 1),
++	PIN_FIELD_BASE(9, 9, 2, 0x00a0, 0x10, 4, 1),
++	PIN_FIELD_BASE(10, 10, 2, 0x00a0, 0x10, 5, 1),
++	PIN_FIELD_BASE(11, 11, 2, 0x00a0, 0x10, 6, 1),
++	PIN_FIELD_BASE(12, 12, 1, 0x00b0, 0x10, 0, 1),
++	PIN_FIELD_BASE(13, 13, 1, 0x00b0, 0x10, 1, 1),
++	PIN_FIELD_BASE(17, 17, 1, 0x00b0, 0x10, 2, 1),
++	PIN_FIELD_BASE(18, 18, 1, 0x00b0, 0x10, 3, 1),
++	PIN_FIELD_BASE(52, 52, 2, 0x00a0, 0x10, 1, 1),
++	PIN_FIELD_BASE(53, 53, 2, 0x00a0, 0x10, 2, 1),
++	PIN_FIELD_BASE(54, 54, 5, 0x0090, 0x10, 8, 1),
++	PIN_FIELD_BASE(55, 55, 5, 0x0090, 0x10, 9, 1),
++	PIN_FIELD_BASE(56, 56, 1, 0x00b0, 0x10, 4, 1),
++	PIN_FIELD_BASE(57, 57, 1, 0x00b0, 0x10, 5, 1),
++	PIN_FIELD_BASE(59, 59, 2, 0x00a0, 0x10, 0, 1),
++	PIN_FIELD_BASE(60, 60, 9, 0x0090, 0x10, 0, 1),
++	PIN_FIELD_BASE(61, 61, 9, 0x0090, 0x10, 1, 1),
++	PIN_FIELD_BASE(66, 66, 5, 0x0090, 0x10, 0, 1),
++	PIN_FIELD_BASE(67, 67, 5, 0x0090, 0x10, 1, 1),
++	PIN_FIELD_BASE(69, 69, 7, 0x00a0, 0x10, 0, 1),
++	PIN_FIELD_BASE(70, 70, 7, 0x00a0, 0x10, 1, 1),
++	PIN_FIELD_BASE(71, 71, 7, 0x00a0, 0x10, 2, 1),
++	PIN_FIELD_BASE(72, 72, 7, 0x00a0, 0x10, 3, 1),
++	PIN_FIELD_BASE(73, 73, 7, 0x00a0, 0x10, 4, 1),
++	PIN_FIELD_BASE(88, 88, 7, 0x00a0, 0x10, 5, 1),
++	PIN_FIELD_BASE(89, 89, 7, 0x00a0, 0x10, 6, 1),
++	PIN_FIELD_BASE(92, 92, 3, 0x00b0, 0x10, 4, 1),
++	PIN_FIELD_BASE(93, 93, 3, 0x00b0, 0x10, 5, 1),
++	PIN_FIELD_BASE(117, 117, 4, 0x0090, 0x10, 0, 1),
++	PIN_FIELD_BASE(118, 118, 4, 0x0090, 0x10, 1, 1),
++	PIN_FIELD_BASE(119, 119, 4, 0x0090, 0x10, 2, 1),
++	PIN_FIELD_BASE(120, 120, 4, 0x0090, 0x10, 3, 1),
++	PIN_FIELD_BASE(121, 121, 4, 0x0090, 0x10, 4, 1),
++	PIN_FIELD_BASE(122, 122, 4, 0x0090, 0x10, 5, 1),
++	PIN_FIELD_BASE(123, 123, 4, 0x0090, 0x10, 6, 1),
++	PIN_FIELD_BASE(124, 124, 4, 0x0090, 0x10, 7, 1),
++	PIN_FIELD_BASE(126, 126, 5, 0x0090, 0x10, 4, 1),
++	PIN_FIELD_BASE(127, 127, 5, 0x0090, 0x10, 5, 1),
++	PIN_FIELD_BASE(128, 128, 5, 0x0090, 0x10, 6, 1),
++	PIN_FIELD_BASE(129, 129, 5, 0x0090, 0x10, 7, 1),
++	PIN_FIELD_BASE(134, 134, 3, 0x00b0, 0x10, 0, 1),
++	PIN_FIELD_BASE(135, 135, 3, 0x00b0, 0x10, 1, 1),
++	PIN_FIELD_BASE(136, 136, 3, 0x00b0, 0x10, 2, 1),
++	PIN_FIELD_BASE(137, 137, 3, 0x00b0, 0x10, 3, 1),
++	PIN_FIELD_BASE(165, 165, 5, 0x0090, 0x10, 2, 1),
++	PIN_FIELD_BASE(166, 166, 5, 0x0090, 0x10, 3, 1),
++	PIN_FIELD_BASE(181, 181, 10, 0x0050, 0x10, 0, 1),
++};
++
++static const struct mtk_pin_field_calc mt8901_pin_drv_range[] = {
++	PIN_FIELD_BASE(0, 0, 8, 0x0000, 0x10, 0, 3),
++	PIN_FIELD_BASE(1, 1, 8, 0x0000, 0x10, 3, 3),
++	PIN_FIELD_BASE(2, 2, 8, 0x0000, 0x10, 6, 3),
++	PIN_FIELD_BASE(3, 3, 8, 0x0000, 0x10, 9, 3),
++	PIN_FIELD_BASE(4, 4, 8, 0x0000, 0x10, 12, 3),
++	PIN_FIELD_BASE(5, 5, 8, 0x0000, 0x10, 15, 3),
++	PIN_FIELD_BASE(6, 6, 8, 0x0000, 0x10, 18, 3),
++	PIN_FIELD_BASE(7, 7, 8, 0x0000, 0x10, 21, 3),
++	PIN_FIELD_BASE(8, 8, 2, 0x0010, 0x10, 9, 3),
++	PIN_FIELD_BASE(9, 9, 2, 0x0010, 0x10, 12, 3),
++	PIN_FIELD_BASE(10, 10, 2, 0x0010, 0x10, 15, 3),
++	PIN_FIELD_BASE(11, 11, 2, 0x0010, 0x10, 18, 3),
++	PIN_FIELD_BASE(12, 12, 1, 0x0010, 0x10, 21, 3),
++	PIN_FIELD_BASE(13, 13, 1, 0x0010, 0x10, 24, 3),
++	PIN_FIELD_BASE(14, 14, 1, 0x0010, 0x10, 9, 3),
++	PIN_FIELD_BASE(15, 15, 1, 0x0010, 0x10, 15, 3),
++	PIN_FIELD_BASE(16, 16, 1, 0x0010, 0x10, 27, 3),
++	PIN_FIELD_BASE(17, 17, 1, 0x0020, 0x10, 0, 3),
++	PIN_FIELD_BASE(18, 18, 1, 0x0020, 0x10, 3, 3),
++	PIN_FIELD_BASE(19, 19, 1, 0x0020, 0x10, 21, 3),
++	PIN_FIELD_BASE(20, 20, 1, 0x0020, 0x10, 24, 3),
++	PIN_FIELD_BASE(21, 21, 1, 0x0020, 0x10, 18, 3),
++	PIN_FIELD_BASE(22, 22, 1, 0x0020, 0x10, 15, 3),
++	PIN_FIELD_BASE(23, 23, 1, 0x0000, 0x10, 0, 3),
++	PIN_FIELD_BASE(24, 24, 1, 0x0000, 0x10, 3, 3),
++	PIN_FIELD_BASE(25, 25, 1, 0x0000, 0x10, 6, 3),
++	PIN_FIELD_BASE(26, 26, 1, 0x0000, 0x10, 9, 3),
++	PIN_FIELD_BASE(27, 27, 1, 0x0000, 0x10, 12, 3),
++	PIN_FIELD_BASE(28, 28, 1, 0x0000, 0x10, 15, 3),
++	PIN_FIELD_BASE(29, 29, 1, 0x0000, 0x10, 18, 3),
++	PIN_FIELD_BASE(30, 30, 1, 0x0000, 0x10, 21, 3),
++	PIN_FIELD_BASE(31, 31, 1, 0x0000, 0x10, 24, 3),
++	PIN_FIELD_BASE(32, 32, 9, 0x0000, 0x10, 0, 3),
++	PIN_FIELD_BASE(33, 33, 1, 0x0000, 0x10, 27, 3),
++	PIN_FIELD_BASE(34, 34, 1, 0x0010, 0x10, 0, 3),
++	PIN_FIELD_BASE(35, 35, 1, 0x0010, 0x10, 3, 3),
++	PIN_FIELD_BASE(36, 36, 9, 0x0000, 0x10, 24, 3),
++	PIN_FIELD_BASE(37, 37, 2, 0x0010, 0x10, 21, 3),
++	PIN_FIELD_BASE(38, 38, 2, 0x0010, 0x10, 24, 3),
++	PIN_FIELD_BASE(39, 39, 1, 0x0010, 0x10, 6, 3),
++	PIN_FIELD_BASE(40, 40, 2, 0x0000, 0x10, 3, 3),
++	PIN_FIELD_BASE(41, 41, 2, 0x0000, 0x10, 6, 3),
++	PIN_FIELD_BASE(42, 42, 2, 0x0000, 0x10, 9, 3),
++	PIN_FIELD_BASE(43, 43, 2, 0x0000, 0x10, 12, 3),
++	PIN_FIELD_BASE(44, 44, 2, 0x0000, 0x10, 15, 3),
++	PIN_FIELD_BASE(45, 45, 2, 0x0000, 0x10, 18, 3),
++	PIN_FIELD_BASE(46, 46, 1, 0x0010, 0x10, 12, 3),
++	PIN_FIELD_BASE(47, 47, 1, 0x0010, 0x10, 18, 3),
++	PIN_FIELD_BASE(48, 48, 2, 0x0000, 0x10, 21, 3),
++	PIN_FIELD_BASE(49, 49, 2, 0x0000, 0x10, 24, 3),
++	PIN_FIELD_BASE(50, 50, 2, 0x0000, 0x10, 27, 3),
++	PIN_FIELD_BASE(51, 51, 2, 0x0010, 0x10, 0, 3),
++	PIN_FIELD_BASE(52, 52, 2, 0x0010, 0x10, 3, 3),
++	PIN_FIELD_BASE(53, 53, 2, 0x0010, 0x10, 6, 3),
++	PIN_FIELD_BASE(54, 54, 5, 0x0010, 0x10, 0, 3),
++	PIN_FIELD_BASE(55, 55, 5, 0x0010, 0x10, 3, 3),
++	PIN_FIELD_BASE(56, 56, 1, 0x0020, 0x10, 6, 3),
++	PIN_FIELD_BASE(57, 57, 1, 0x0020, 0x10, 9, 3),
++	PIN_FIELD_BASE(58, 58, 1, 0x0020, 0x10, 12, 3),
++	PIN_FIELD_BASE(59, 59, 2, 0x0000, 0x10, 0, 3),
++	PIN_FIELD_BASE(60, 60, 9, 0x0000, 0x10, 3, 3),
++	PIN_FIELD_BASE(61, 61, 9, 0x0000, 0x10, 6, 3),
++	PIN_FIELD_BASE(62, 62, 9, 0x0000, 0x10, 9, 3),
++	PIN_FIELD_BASE(63, 63, 9, 0x0000, 0x10, 12, 3),
++	PIN_FIELD_BASE(64, 64, 9, 0x0000, 0x10, 15, 3),
++	PIN_FIELD_BASE(65, 65, 9, 0x0000, 0x10, 18, 3),
++	PIN_FIELD_BASE(66, 66, 5, 0x0000, 0x10, 0, 3),
++	PIN_FIELD_BASE(67, 67, 5, 0x0000, 0x10, 3, 3),
++	PIN_FIELD_BASE(68, 68, 9, 0x0000, 0x10, 21, 3),
++	PIN_FIELD_BASE(69, 69, 7, 0x0000, 0x10, 0, 3),
++	PIN_FIELD_BASE(70, 70, 7, 0x0000, 0x10, 3, 3),
++	PIN_FIELD_BASE(71, 71, 7, 0x0000, 0x10, 6, 3),
++	PIN_FIELD_BASE(72, 72, 7, 0x0000, 0x10, 9, 3),
++	PIN_FIELD_BASE(73, 73, 7, 0x0000, 0x10, 12, 3),
++	PIN_FIELD_BASE(74, 74, 7, 0x0000, 0x10, 15, 3),
++	PIN_FIELD_BASE(75, 75, 7, 0x0000, 0x10, 18, 3),
++	PIN_FIELD_BASE(76, 76, 7, 0x0000, 0x10, 21, 3),
++	PIN_FIELD_BASE(77, 77, 7, 0x0000, 0x10, 24, 3),
++	PIN_FIELD_BASE(78, 78, 7, 0x0000, 0x10, 27, 3),
++	PIN_FIELD_BASE(79, 79, 7, 0x0010, 0x10, 0, 3),
++	PIN_FIELD_BASE(80, 80, 7, 0x0010, 0x10, 3, 3),
++	PIN_FIELD_BASE(81, 81, 7, 0x0010, 0x10, 6, 3),
++	PIN_FIELD_BASE(82, 82, 7, 0x0010, 0x10, 9, 3),
++	PIN_FIELD_BASE(83, 83, 7, 0x0010, 0x10, 12, 3),
++	PIN_FIELD_BASE(84, 84, 7, 0x0010, 0x10, 15, 3),
++	PIN_FIELD_BASE(85, 85, 7, 0x0010, 0x10, 18, 3),
++	PIN_FIELD_BASE(86, 86, 7, 0x0010, 0x10, 21, 3),
++	PIN_FIELD_BASE(87, 87, 7, 0x0010, 0x10, 24, 3),
++	PIN_FIELD_BASE(88, 88, 7, 0x0010, 0x10, 27, 3),
++	PIN_FIELD_BASE(89, 89, 7, 0x0020, 0x10, 0, 3),
++	PIN_FIELD_BASE(90, 90, 7, 0x0020, 0x10, 3, 3),
++	PIN_FIELD_BASE(91, 91, 7, 0x0020, 0x10, 6, 3),
++	PIN_FIELD_BASE(92, 92, 3, 0x0010, 0x10, 18, 3),
++	PIN_FIELD_BASE(93, 93, 3, 0x0010, 0x10, 21, 3),
++	PIN_FIELD_BASE(94, 94, 3, 0x0010, 0x10, 24, 3),
++	PIN_FIELD_BASE(95, 95, 3, 0x0010, 0x10, 27, 3),
++	PIN_FIELD_BASE(96, 96, 3, 0x0020, 0x10, 0, 3),
++	PIN_FIELD_BASE(97, 97, 3, 0x0020, 0x10, 3, 3),
++	PIN_FIELD_BASE(98, 98, 3, 0x0020, 0x10, 6, 3),
++	PIN_FIELD_BASE(99, 99, 3, 0x0020, 0x10, 9, 3),
++	PIN_FIELD_BASE(100, 100, 3, 0x0020, 0x10, 12, 3),
++	PIN_FIELD_BASE(101, 101, 3, 0x0020, 0x10, 15, 3),
++	PIN_FIELD_BASE(102, 102, 3, 0x0020, 0x10, 18, 3),
++	PIN_FIELD_BASE(103, 103, 3, 0x0020, 0x10, 21, 3),
++	PIN_FIELD_BASE(104, 104, 3, 0x0020, 0x10, 24, 3),
++	PIN_FIELD_BASE(105, 105, 3, 0x0020, 0x10, 27, 3),
++	PIN_FIELD_BASE(106, 106, 8, 0x0000, 0x10, 24, 3),
++	PIN_FIELD_BASE(107, 107, 8, 0x0000, 0x10, 27, 3),
++	PIN_FIELD_BASE(108, 108, 8, 0x0010, 0x10, 0, 3),
++	PIN_FIELD_BASE(109, 109, 8, 0x0010, 0x10, 3, 3),
++	PIN_FIELD_BASE(110, 110, 8, 0x0010, 0x10, 6, 3),
++	PIN_FIELD_BASE(111, 111, 8, 0x0010, 0x10, 9, 3),
++	PIN_FIELD_BASE(112, 112, 5, 0x0010, 0x10, 15, 3),
++	PIN_FIELD_BASE(113, 113, 5, 0x0010, 0x10, 18, 3),
++	PIN_FIELD_BASE(114, 114, 5, 0x0010, 0x10, 21, 3),
++	PIN_FIELD_BASE(115, 115, 5, 0x0010, 0x10, 24, 3),
++	PIN_FIELD_BASE(116, 116, 5, 0x0010, 0x10, 27, 3),
++	PIN_FIELD_BASE(117, 117, 4, 0x0000, 0x10, 24, 3),
++	PIN_FIELD_BASE(118, 118, 4, 0x0000, 0x10, 27, 3),
++	PIN_FIELD_BASE(119, 119, 4, 0x0010, 0x10, 0, 3),
++	PIN_FIELD_BASE(120, 120, 4, 0x0010, 0x10, 3, 3),
++	PIN_FIELD_BASE(121, 121, 4, 0x0010, 0x10, 6, 3),
++	PIN_FIELD_BASE(122, 122, 4, 0x0010, 0x10, 9, 3),
++	PIN_FIELD_BASE(123, 123, 4, 0x0010, 0x10, 12, 3),
++	PIN_FIELD_BASE(124, 124, 4, 0x0010, 0x10, 15, 3),
++	PIN_FIELD_BASE(125, 125, 4, 0x0010, 0x10, 18, 3),
++	PIN_FIELD_BASE(126, 126, 5, 0x0000, 0x10, 18, 3),
++	PIN_FIELD_BASE(127, 127, 5, 0x0000, 0x10, 21, 3),
++	PIN_FIELD_BASE(128, 128, 5, 0x0000, 0x10, 24, 3),
++	PIN_FIELD_BASE(129, 129, 5, 0x0000, 0x10, 27, 3),
++	PIN_FIELD_BASE(130, 130, 4, 0x0010, 0x10, 21, 3),
++	PIN_FIELD_BASE(131, 131, 4, 0x0010, 0x10, 24, 3),
++	PIN_FIELD_BASE(132, 132, 4, 0x0010, 0x10, 27, 3),
++	PIN_FIELD_BASE(133, 133, 4, 0x0020, 0x10, 0, 3),
++	PIN_FIELD_BASE(134, 134, 3, 0x0000, 0x10, 0, 3),
++	PIN_FIELD_BASE(135, 135, 3, 0x0000, 0x10, 3, 3),
++	PIN_FIELD_BASE(136, 136, 3, 0x0000, 0x10, 6, 3),
++	PIN_FIELD_BASE(137, 137, 3, 0x0000, 0x10, 9, 3),
++	PIN_FIELD_BASE(138, 138, 3, 0x0000, 0x10, 12, 3),
++	PIN_FIELD_BASE(139, 139, 3, 0x0000, 0x10, 15, 3),
++	PIN_FIELD_BASE(140, 140, 3, 0x0000, 0x10, 18, 3),
++	PIN_FIELD_BASE(141, 141, 3, 0x0000, 0x10, 21, 3),
++	PIN_FIELD_BASE(142, 142, 3, 0x0000, 0x10, 24, 3),
++	PIN_FIELD_BASE(143, 143, 3, 0x0000, 0x10, 27, 3),
++	PIN_FIELD_BASE(144, 144, 3, 0x0010, 0x10, 0, 3),
++	PIN_FIELD_BASE(145, 145, 3, 0x0010, 0x10, 3, 3),
++	PIN_FIELD_BASE(146, 146, 3, 0x0010, 0x10, 6, 3),
++	PIN_FIELD_BASE(147, 147, 3, 0x0010, 0x10, 9, 3),
++	PIN_FIELD_BASE(148, 148, 3, 0x0010, 0x10, 12, 3),
++	PIN_FIELD_BASE(149, 149, 3, 0x0010, 0x10, 15, 3),
++	PIN_FIELD_BASE(150, 150, 4, 0x0020, 0x10, 3, 3),
++	PIN_FIELD_BASE(151, 151, 4, 0x0020, 0x10, 18, 3),
++	PIN_FIELD_BASE(152, 152, 4, 0x0020, 0x10, 15, 3),
++	PIN_FIELD_BASE(153, 153, 4, 0x0020, 0x10, 12, 3),
++	PIN_FIELD_BASE(154, 154, 4, 0x0020, 0x10, 6, 3),
++	PIN_FIELD_BASE(155, 155, 4, 0x0020, 0x10, 9, 3),
++	PIN_FIELD_BASE(156, 156, 4, 0x0000, 0x10, 0, 3),
++	PIN_FIELD_BASE(157, 157, 4, 0x0000, 0x10, 3, 3),
++	PIN_FIELD_BASE(158, 158, 4, 0x0000, 0x10, 6, 3),
++	PIN_FIELD_BASE(159, 159, 4, 0x0000, 0x10, 9, 3),
++	PIN_FIELD_BASE(160, 160, 4, 0x0000, 0x10, 12, 3),
++	PIN_FIELD_BASE(161, 161, 4, 0x0000, 0x10, 15, 3),
++	PIN_FIELD_BASE(162, 162, 4, 0x0000, 0x10, 18, 3),
++	PIN_FIELD_BASE(163, 163, 4, 0x0000, 0x10, 21, 3),
++	PIN_FIELD_BASE(164, 164, 5, 0x0010, 0x10, 6, 3),
++	PIN_FIELD_BASE(165, 165, 5, 0x0000, 0x10, 9, 3),
++	PIN_FIELD_BASE(166, 166, 5, 0x0000, 0x10, 12, 3),
++	PIN_FIELD_BASE(167, 167, 5, 0x0000, 0x10, 6, 3),
++	PIN_FIELD_BASE(168, 168, 5, 0x0010, 0x10, 9, 3),
++	PIN_FIELD_BASE(169, 169, 5, 0x0010, 0x10, 12, 3),
++	PIN_FIELD_BASE(170, 170, 5, 0x0000, 0x10, 15, 3),
++	PIN_FIELD_BASE(171, 171, 6, 0x0000, 0x10, 0, 3),
++	PIN_FIELD_BASE(172, 172, 6, 0x0000, 0x10, 3, 3),
++	PIN_FIELD_BASE(173, 173, 6, 0x0000, 0x10, 6, 3),
++	PIN_FIELD_BASE(174, 174, 6, 0x0000, 0x10, 9, 3),
++	PIN_FIELD_BASE(175, 175, 6, 0x0000, 0x10, 12, 3),
++	PIN_FIELD_BASE(176, 176, 6, 0x0000, 0x10, 15, 3),
++	PIN_FIELD_BASE(177, 177, 6, 0x0000, 0x10, 18, 3),
++	PIN_FIELD_BASE(178, 178, 6, 0x0000, 0x10, 21, 3),
++	PIN_FIELD_BASE(179, 179, 6, 0x0000, 0x10, 24, 3),
++	PIN_FIELD_BASE(180, 180, 6, 0x0000, 0x10, 27, 3),
++	PIN_FIELD_BASE(181, 181, 10, 0x0000, 0x10, 0, 3),
++};
++
++static const struct mtk_pin_field_calc mt8901_pin_drv_adv_range[] = {
++	PIN_FIELD_BASE(8, 8, 2, 0x0030, 0x10, 6, 3),
++	PIN_FIELD_BASE(9, 9, 2, 0x0030, 0x10, 9, 3),
++	PIN_FIELD_BASE(10, 10, 2, 0x0030, 0x10, 12, 3),
++	PIN_FIELD_BASE(11, 11, 2, 0x0030, 0x10, 15, 3),
++	PIN_FIELD_BASE(12, 12, 1, 0x0040, 0x10, 0, 3),
++	PIN_FIELD_BASE(13, 13, 1, 0x0040, 0x10, 3, 3),
++	PIN_FIELD_BASE(17, 17, 1, 0x0040, 0x10, 6, 3),
++	PIN_FIELD_BASE(18, 18, 1, 0x0040, 0x10, 9, 3),
++	PIN_FIELD_BASE(52, 52, 2, 0x0030, 0x10, 0, 3),
++	PIN_FIELD_BASE(53, 53, 2, 0x0030, 0x10, 3, 3),
++	PIN_FIELD_BASE(54, 54, 5, 0x0030, 0x10, 24, 3),
++	PIN_FIELD_BASE(55, 55, 5, 0x0030, 0x10, 27, 3),
++	PIN_FIELD_BASE(56, 56, 1, 0x0040, 0x10, 12, 3),
++	PIN_FIELD_BASE(57, 57, 1, 0x0040, 0x10, 15, 3),
++	PIN_FIELD_BASE(60, 60, 9, 0x0020, 0x10, 0, 3),
++	PIN_FIELD_BASE(61, 61, 9, 0x0020, 0x10, 3, 3),
++	PIN_FIELD_BASE(66, 66, 5, 0x0030, 0x10, 0, 3),
++	PIN_FIELD_BASE(67, 67, 5, 0x0030, 0x10, 3, 3),
++	PIN_FIELD_BASE(70, 70, 7, 0x0030, 0x10, 0, 3),
++	PIN_FIELD_BASE(71, 71, 7, 0x0030, 0x10, 3, 3),
++	PIN_FIELD_BASE(72, 72, 7, 0x0030, 0x10, 6, 3),
++	PIN_FIELD_BASE(73, 73, 7, 0x0030, 0x10, 9, 3),
++	PIN_FIELD_BASE(88, 88, 7, 0x0030, 0x10, 12, 3),
++	PIN_FIELD_BASE(89, 89, 7, 0x0030, 0x10, 15, 3),
++	PIN_FIELD_BASE(92, 92, 3, 0x0040, 0x10, 12, 3),
++	PIN_FIELD_BASE(93, 93, 3, 0x0040, 0x10, 15, 3),
++	PIN_FIELD_BASE(117, 117, 4, 0x0030, 0x10, 0, 3),
++	PIN_FIELD_BASE(118, 118, 4, 0x0030, 0x10, 3, 3),
++	PIN_FIELD_BASE(119, 119, 4, 0x0030, 0x10, 6, 3),
++	PIN_FIELD_BASE(120, 120, 4, 0x0030, 0x10, 9, 3),
++	PIN_FIELD_BASE(121, 121, 4, 0x0030, 0x10, 12, 3),
++	PIN_FIELD_BASE(122, 122, 4, 0x0030, 0x10, 15, 3),
++	PIN_FIELD_BASE(123, 123, 4, 0x0030, 0x10, 18, 3),
++	PIN_FIELD_BASE(124, 124, 4, 0x0030, 0x10, 21, 3),
++	PIN_FIELD_BASE(126, 126, 5, 0x0030, 0x10, 12, 3),
++	PIN_FIELD_BASE(127, 127, 5, 0x0030, 0x10, 15, 3),
++	PIN_FIELD_BASE(128, 128, 5, 0x0030, 0x10, 18, 3),
++	PIN_FIELD_BASE(129, 129, 5, 0x0030, 0x10, 21, 3),
++	PIN_FIELD_BASE(134, 134, 3, 0x0040, 0x10, 0, 3),
++	PIN_FIELD_BASE(135, 135, 3, 0x0040, 0x10, 3, 3),
++	PIN_FIELD_BASE(136, 136, 3, 0x0040, 0x10, 6, 3),
++	PIN_FIELD_BASE(137, 137, 3, 0x0040, 0x10, 9, 3),
++	PIN_FIELD_BASE(165, 165, 5, 0x0030, 0x10, 6, 3),
++	PIN_FIELD_BASE(166, 166, 5, 0x0030, 0x10, 9, 3),
++};
++
++static const struct mtk_pin_field_calc mt8901_pin_rsel_range[] = {
++	PIN_FIELD_BASE(8, 8, 2, 0x0110, 0x10, 6, 3),
++	PIN_FIELD_BASE(9, 9, 2, 0x0110, 0x10, 9, 3),
++	PIN_FIELD_BASE(10, 10, 2, 0x0110, 0x10, 12, 3),
++	PIN_FIELD_BASE(11, 11, 2, 0x0110, 0x10, 15, 3),
++	PIN_FIELD_BASE(12, 12, 1, 0x0130, 0x10, 0, 1),
++	PIN_FIELD_BASE(13, 13, 1, 0x0130, 0x10, 1, 1),
++	PIN_FIELD_BASE(17, 17, 1, 0x0130, 0x10, 2, 1),
++	PIN_FIELD_BASE(18, 18, 1, 0x0130, 0x10, 3, 1),
++	PIN_FIELD_BASE(52, 52, 2, 0x0110, 0x10, 0, 3),
++	PIN_FIELD_BASE(53, 53, 2, 0x0110, 0x10, 3, 3),
++	PIN_FIELD_BASE(54, 54, 5, 0x0110, 0x10, 12, 3),
++	PIN_FIELD_BASE(55, 55, 5, 0x0110, 0x10, 15, 3),
++	PIN_FIELD_BASE(56, 56, 1, 0x0130, 0x10, 4, 1),
++	PIN_FIELD_BASE(57, 57, 1, 0x0130, 0x10, 5, 1),
++	PIN_FIELD_BASE(60, 60, 9, 0x00f0, 0x10, 0, 3),
++	PIN_FIELD_BASE(61, 61, 9, 0x00f0, 0x10, 3, 3),
++	PIN_FIELD_BASE(66, 66, 5, 0x0110, 0x10, 0, 1),
++	PIN_FIELD_BASE(67, 67, 5, 0x0110, 0x10, 1, 1),
++	PIN_FIELD_BASE(70, 70, 7, 0x0100, 0x10, 0, 3),
++	PIN_FIELD_BASE(71, 71, 7, 0x0100, 0x10, 3, 3),
++	PIN_FIELD_BASE(72, 72, 7, 0x0100, 0x10, 6, 3),
++	PIN_FIELD_BASE(73, 73, 7, 0x0100, 0x10, 9, 3),
++	PIN_FIELD_BASE(88, 88, 7, 0x0100, 0x10, 12, 3),
++	PIN_FIELD_BASE(89, 89, 7, 0x0100, 0x10, 15, 3),
++	PIN_FIELD_BASE(92, 92, 3, 0x0120, 0x10, 12, 3),
++	PIN_FIELD_BASE(93, 93, 3, 0x0120, 0x10, 15, 3),
++	PIN_FIELD_BASE(117, 117, 4, 0x0100, 0x10, 0, 3),
++	PIN_FIELD_BASE(118, 118, 4, 0x0100, 0x10, 3, 3),
++	PIN_FIELD_BASE(119, 119, 4, 0x0100, 0x10, 6, 3),
++	PIN_FIELD_BASE(120, 120, 4, 0x0100, 0x10, 9, 3),
++	PIN_FIELD_BASE(121, 121, 4, 0x0100, 0x10, 12, 3),
++	PIN_FIELD_BASE(122, 122, 4, 0x0100, 0x10, 15, 3),
++	PIN_FIELD_BASE(123, 123, 4, 0x0100, 0x10, 18, 3),
++	PIN_FIELD_BASE(124, 124, 4, 0x0100, 0x10, 21, 3),
++	PIN_FIELD_BASE(126, 126, 5, 0x0110, 0x10, 8, 1),
++	PIN_FIELD_BASE(127, 127, 5, 0x0110, 0x10, 9, 1),
++	PIN_FIELD_BASE(128, 128, 5, 0x0110, 0x10, 10, 1),
++	PIN_FIELD_BASE(129, 129, 5, 0x0110, 0x10, 11, 1),
++	PIN_FIELD_BASE(134, 134, 3, 0x0120, 0x10, 0, 3),
++	PIN_FIELD_BASE(135, 135, 3, 0x0120, 0x10, 3, 3),
++	PIN_FIELD_BASE(136, 136, 3, 0x0120, 0x10, 6, 3),
++	PIN_FIELD_BASE(137, 137, 3, 0x0120, 0x10, 9, 3),
++	PIN_FIELD_BASE(165, 165, 5, 0x0110, 0x10, 2, 3),
++	PIN_FIELD_BASE(166, 166, 5, 0x0110, 0x10, 5, 3),
++};
++
++static const struct mtk_pin_rsel mt8901_pin_rsel_val_range[] = {
++	0
++};
++
++static const unsigned int mt8901_pull_type[] = {
++	MTK_PULL_PUPD_R1R0_TYPE, /*0*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*1*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*2*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*3*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*4*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*5*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*6*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*7*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*8*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*9*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*10*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*11*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*12*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*13*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*14*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*15*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*16*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*17*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*18*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*19*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*20*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*21*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*22*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*23*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*24*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*25*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*26*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*27*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*28*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*29*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*30*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*31*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*32*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*33*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*34*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*35*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*36*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*37*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*38*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*39*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*40*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*41*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*42*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*43*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*44*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*45*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*46*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*47*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*48*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*49*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*50*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*51*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*52*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*53*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*54*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*55*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*56*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*57*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*58*/
++	MTK_PULL_PU_PD_TYPE, /*59*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*60*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*61*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*62*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*63*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*64*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*65*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*66*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*67*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*68*/
++	MTK_PULL_PU_PD_TYPE, /*69*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*70*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*71*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*72*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*73*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*74*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*75*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*76*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*77*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*78*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*79*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*80*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*81*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*82*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*83*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*84*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*85*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*86*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*87*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*88*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*89*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*90*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*91*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*92*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*93*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*94*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*95*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*96*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*97*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*98*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*99*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*100*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*101*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*102*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*103*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*104*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*105*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*106*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*107*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*108*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*109*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*110*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*111*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*112*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*113*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*114*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*115*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*116*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*117*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*118*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*119*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*120*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*121*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*122*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*123*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*124*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*125*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*126*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*127*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*128*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*129*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*130*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*131*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*132*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*133*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*134*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*135*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*136*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*137*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*138*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*139*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*140*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*141*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*142*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*143*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*144*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*145*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*146*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*147*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*148*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*149*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*150*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*151*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*152*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*153*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*154*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*155*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*156*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*157*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*158*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*159*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*160*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*161*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*162*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*163*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*164*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*165*/
++	MTK_PULL_PU_PD_RSEL_TYPE, /*166*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*167*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*168*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*169*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*170*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*171*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*172*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*173*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*174*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*175*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*176*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*177*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*178*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*179*/
++	MTK_PULL_PUPD_R1R0_TYPE, /*180*/
++	MTK_PULL_PU_PD_TYPE, /*181*/
++	0, /*182*/
++	0, /*183*/
++	0, /*184*/
++	0, /*185*/
++	0, /*186*/
++	0, /*187*/
++	0, /*188*/
++	0, /*189*/
++	0, /*190*/
++	0, /*191*/
++	0, /*192*/
++	0, /*193*/
++	0, /*194*/
++	0, /*195*/
++	0, /*196*/
++	0, /*197*/
++	0, /*198*/
++	0, /*199*/
++	0, /*200*/
++	0, /*201*/
++	0, /*202*/
++	0, /*203*/
++	0, /*204*/
++	0, /*205*/
++	0, /*206*/
++	0, /*207*/
++	0, /*208*/
++};
++
++static const struct mtk_pin_reg_calc mt8901_reg_cals[PINCTRL_PIN_REG_MAX] = {
++	[PINCTRL_PIN_REG_MODE] = MTK_RANGE(mt8901_pin_mode_range),
++	[PINCTRL_PIN_REG_DIR] = MTK_RANGE(mt8901_pin_dir_range),
++	[PINCTRL_PIN_REG_DI] = MTK_RANGE(mt8901_pin_di_range),
++	[PINCTRL_PIN_REG_DO] = MTK_RANGE(mt8901_pin_do_range),
++	[PINCTRL_PIN_REG_SMT] = MTK_RANGE(mt8901_pin_smt_range),
++	[PINCTRL_PIN_REG_IES] = MTK_RANGE(mt8901_pin_ies_range),
++	[PINCTRL_PIN_REG_PUPD] = MTK_RANGE(mt8901_pin_pupd_range),
++	[PINCTRL_PIN_REG_R0] = MTK_RANGE(mt8901_pin_r0_range),
++	[PINCTRL_PIN_REG_R1] = MTK_RANGE(mt8901_pin_r1_range),
++	[PINCTRL_PIN_REG_PU] = MTK_RANGE(mt8901_pin_pu_range),
++	[PINCTRL_PIN_REG_PD] = MTK_RANGE(mt8901_pin_pd_range),
++	[PINCTRL_PIN_REG_DRV] = MTK_RANGE(mt8901_pin_drv_range),
++	[PINCTRL_PIN_REG_DRV_ADV] = MTK_RANGE(mt8901_pin_drv_adv_range),
++	[PINCTRL_PIN_REG_RSEL] = MTK_RANGE(mt8901_pin_rsel_range),
++};
++
++static const char * const mt8901_pinctrl_register_base_name[] = {
++	"iocfg0", "iocfg_lt2", "iocfg_lt3", "iocfg_rt1", "iocfg_rt2", "iocfg_rt3",
++	"iocfg_tr", "iocfg_rt0", "iocfg_lt1", "iocfg_lb", "iocfg_rb",
++};
++
++static const struct mtk_eint_hw mt8901_eint_hw = {
++	.port_mask = 0xf,
++	.ports     = 7,
++	.ap_num    = 209,
++	.db_cnt    = 32,
++	.db_time   = debounce_time_mt8901,
++	.has_event_mask = true,
++};
++
++static const unsigned int mt8901_eint_event_unmask[] = {20};
++
++static const struct mtk_pin_soc mt8901_data = {
++	.reg_cal = mt8901_reg_cals,
++	.pins = mtk_pins_mt8901,
++	.npins = ARRAY_SIZE(mtk_pins_mt8901),
++	.ngrps = ARRAY_SIZE(mtk_pins_mt8901),
++	.eint_hw = &mt8901_eint_hw,
++	.eint_pin = eint_pins_mt8901,
++	.nfuncs = 8,
++	.gpio_m = 0,
++	.base_names = mt8901_pinctrl_register_base_name,
++	.nbase_names = ARRAY_SIZE(mt8901_pinctrl_register_base_name),
++	.pull_type = mt8901_pull_type,
++	.pin_rsel = mt8901_pin_rsel_val_range,
++	.npin_rsel = ARRAY_SIZE(mt8901_pin_rsel_val_range), /*numsel*/
++	.bias_set_combo = mtk_pinconf_bias_set_combo,
++	.bias_get_combo = mtk_pinconf_bias_get_combo,
++	.drive_set = mtk_pinconf_drive_set_rev1,
++	.drive_get = mtk_pinconf_drive_get_rev1,
++	.adv_drive_set = mtk_pinconf_adv_drive_set_raw,
++	.adv_drive_get = mtk_pinconf_adv_drive_get_raw,
++	.eint_event_unmask = mt8901_eint_event_unmask,
++	.num_eint_event_unmask = ARRAY_SIZE(mt8901_eint_event_unmask),
++};
++
++static const struct acpi_device_id mt8901_pinctrl_acpi_match[] = {
++	{"NVDA9221", (kernel_ulong_t)&mt8901_data },
++	{ }
++};
++MODULE_DEVICE_TABLE(acpi, mt8901_pinctrl_acpi_match);
++
++static struct platform_driver mt8901_pinctrl_driver = {
++	.driver = {
++		.name = "mt8901-pinctrl",
++		.acpi_match_table = ACPI_PTR(mt8901_pinctrl_acpi_match),
++		.pm = pm_sleep_ptr(&mtk_paris_pinctrl_pm_ops)
++	},
++	.probe = mtk_paris_pinctrl_probe,
++};
++
++static int __init mt8901_pinctrl_init(void)
++{
++	return platform_driver_register(&mt8901_pinctrl_driver);
++}
++
++arch_initcall(mt8901_pinctrl_init);
++
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("MediaTek MT8901 Pinctrl Driver");
+diff --git a/drivers/pinctrl/mediatek/pinctrl-mtk-common-v2.c b/drivers/pinctrl/mediatek/pinctrl-mtk-common-v2.c
+index faa6dbf0f..e4de7361d 100644
+--- a/drivers/pinctrl/mediatek/pinctrl-mtk-common-v2.c
++++ b/drivers/pinctrl/mediatek/pinctrl-mtk-common-v2.c
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /*
+- * Copyright (C) 2018 MediaTek Inc.
++ * Copyright (C) 2018-2025 MediaTek Inc.
+  *
+  * Author: Sean Wang <sean.wang@mediatek.com>
+  *
+@@ -15,6 +15,7 @@
+ #include <linux/module.h>
+ #include <linux/of_address.h>
+ #include <linux/of_irq.h>
++#include <linux/soc/mediatek/mtk-pinctrl.h>
+ 
+ #include "mtk-eint.h"
+ #include "pinctrl-mtk-common-v2.h"
+@@ -370,18 +371,30 @@ int mtk_build_eint(struct mtk_pinctrl *hw, struct platform_device *pdev)
+ {
+ 	struct device_node *np = pdev->dev.of_node;
+ 	int ret, i, j, count_reg_names;
++	struct fwnode_handle *fwnode = dev_fwnode(&pdev->dev);
++	struct resource *res;
+ 
+ 	if (!IS_ENABLED(CONFIG_EINT_MTK))
+ 		return 0;
+ 
+-	if (!of_property_read_bool(np, "interrupt-controller"))
++	if (is_of_node(fwnode) && !of_property_read_bool(np, "interrupt-controller"))
+ 		return -ENODEV;
+ 
+ 	hw->eint = devm_kzalloc(hw->dev, sizeof(*hw->eint), GFP_KERNEL);
+ 	if (!hw->eint)
+ 		return -ENOMEM;
+ 
+-	count_reg_names = of_property_count_strings(np, "reg-names");
++	if (is_of_node(fwnode)) {
++		count_reg_names = of_property_count_strings(np, "reg-names");
++	} else {
++		count_reg_names = 0;
++		for (i = 0; i < pdev->num_resources; i++) {
++			struct resource *r = &pdev->resource[i];
++
++			if (resource_type(r) == IORESOURCE_MEM)
++				count_reg_names++;
++		}
++	}
+ 	if (count_reg_names < 0)
+ 		return -EINVAL;
+ 
+@@ -397,14 +410,18 @@ int mtk_build_eint(struct mtk_pinctrl *hw, struct platform_device *pdev)
+ 	}
+ 
+ 	for (i = hw->soc->nbase_names, j = 0; i < count_reg_names; i++, j++) {
+-		hw->eint->base[j] = of_iomap(np, i);
++		res = platform_get_resource(pdev, IORESOURCE_MEM, i);
++		hw->eint->base[j] = is_of_node(fwnode) ? of_iomap(np, i) :
++					ioremap(res->start, resource_size(res));
+ 		if (IS_ERR(hw->eint->base[j])) {
+ 			ret = PTR_ERR(hw->eint->base[j]);
+ 			goto err_free_eint;
+ 		}
+ 	}
+ 
+-	hw->eint->irq = irq_of_parse_and_map(np, 0);
++	hw->eint->irq = is_of_node(fwnode)
++			? irq_of_parse_and_map(np, 0)
++			: platform_get_irq(pdev, 0);
+ 	if (!hw->eint->irq) {
+ 		ret = -EINVAL;
+ 		goto err_free_eint;
+@@ -419,6 +436,8 @@ int mtk_build_eint(struct mtk_pinctrl *hw, struct platform_device *pdev)
+ 	hw->eint->hw = hw->soc->eint_hw;
+ 	hw->eint->pctl = hw;
+ 	hw->eint->gpio_xlate = &mtk_eint_xt;
++	hw->eint->event_pins = hw->soc->eint_event_unmask;
++	hw->eint->num_event_pins = hw->soc->num_eint_event_unmask;
+ 
+ 	ret = mtk_eint_do_init(hw->eint, hw->soc->eint_pin);
+ 	if (ret)
+@@ -609,10 +628,15 @@ static int mtk_pinconf_bias_set_pu_pd(struct mtk_pinctrl *hw,
+ 	if (arg == MTK_DISABLE) {
+ 		pu = 0;
+ 		pd = 0;
+-	} else if ((arg == MTK_ENABLE) && pullup) {
++	} else if (arg == MTK_ENABLE && pullup == MTK_BUS_HOLD) {
++		if (pd_only)
++			return -EINVAL; /* Bus-hold needs both PU and PD. */
++		pu = 1;
++		pd = 1;
++	} else if ((arg == MTK_ENABLE) && pullup == 1) {
+ 		pu = 1;
+ 		pd = 0;
+-	} else if ((arg == MTK_ENABLE) && !pullup) {
++	} else if ((arg == MTK_ENABLE) && pullup == 0) {
+ 		pu = 0;
+ 		pd = 1;
+ 	} else {
+@@ -634,6 +658,12 @@ static int mtk_pinconf_bias_set_pullsel_pullen(struct mtk_pinctrl *hw,
+ {
+ 	int err, enable;
+ 
++	/* Bus-hold is not supported for the PULLSEL/PULLEN path; reject explicitly */
++	if (pullup == MTK_BUS_HOLD) {
++		err = -EINVAL;
++		goto out;
++	}
++
+ 	if (arg == MTK_DISABLE)
+ 		enable = 0;
+ 	else if (arg == MTK_ENABLE)
+@@ -659,6 +689,12 @@ static int mtk_pinconf_bias_set_pupd_r1_r0(struct mtk_pinctrl *hw,
+ {
+ 	int err, r0, r1;
+ 
++	/* Bus-hold is not supported for R1R0 path; reject explicitly */
++	if (pullup == MTK_BUS_HOLD) {
++		err = -EINVAL;
++		goto out;
++	}
++
+ 	if ((arg == MTK_DISABLE) || (arg == MTK_PUPD_SET_R1R0_00)) {
+ 		pullup = 0;
+ 		r0 = 0;
+@@ -779,10 +815,18 @@ int mtk_pinconf_bias_set_combo(struct mtk_pinctrl *hw,
+ 	else
+ 		try_all_type = MTK_PULL_TYPE_MASK;
+ 
++	/*
++	 * Explicitly handle bus-hold for RSEL type: skip the RSEL path when
++	 * MTK_BUS_HOLD is requested.
++	 */
+ 	if (try_all_type & MTK_PULL_RSEL_TYPE) {
+-		err = mtk_pinconf_bias_set_pu_pd_rsel(hw, desc, pullup, arg);
+-		if (!err)
+-			return 0;
++		if (pullup == MTK_BUS_HOLD) {
++			/* Bus-hold not supported for RSEL */
++		} else {
++			err = mtk_pinconf_bias_set_pu_pd_rsel(hw, desc, pullup, arg);
++			if (!err)
++				return 0;
++		}
+ 	}
+ 
+ 	if (try_all_type & MTK_PULL_PD_TYPE) {
+@@ -814,6 +858,128 @@ int mtk_pinconf_bias_set_combo(struct mtk_pinctrl *hw,
+ }
+ EXPORT_SYMBOL_GPL(mtk_pinconf_bias_set_combo);
+ 
++/*
++ * Registry of active mtk_pinctrl instances so that client drivers
++ * (see mtk_pinctrl_program_bias_by_gpio) can resolve an absolute SoC
++ * pin number to the owning controller without having a device handle.
++ * Number of live controllers per system is small (typically 1-2), so a
++ * flat list guarded by a mutex is sufficient.
++ */
++static LIST_HEAD(mtk_pinctrl_instances);
++static DEFINE_MUTEX(mtk_pinctrl_instances_lock);
++
++void mtk_pinctrl_register_instance(struct mtk_pinctrl *hw)
++{
++	mutex_lock(&mtk_pinctrl_instances_lock);
++	list_add_tail(&hw->instance_node, &mtk_pinctrl_instances);
++	mutex_unlock(&mtk_pinctrl_instances_lock);
++}
++EXPORT_SYMBOL_GPL(mtk_pinctrl_register_instance);
++
++void mtk_pinctrl_unregister_instance(struct mtk_pinctrl *hw)
++{
++	mutex_lock(&mtk_pinctrl_instances_lock);
++	list_del(&hw->instance_node);
++	mutex_unlock(&mtk_pinctrl_instances_lock);
++}
++EXPORT_SYMBOL_GPL(mtk_pinctrl_unregister_instance);
++
++/*
++ * Translate the public API's constants to the pinctrl-internal ones.
++ * Kept explicit rather than assumed-equal so the two can evolve
++ * independently (client drivers do not include pinctrl-mtk-common-v2.h).
++ */
++static int mtk_pinctrl_public_pullup_to_internal(u32 pub, u32 *out)
++{
++	switch (pub) {
++	case MTK_PIN_PULLDOWN:
++		*out = MTK_PULLDOWN;
++		return 0;
++	case MTK_PIN_PULLUP:
++		*out = MTK_PULLUP;
++		return 0;
++	case MTK_PIN_BUS_HOLD:
++		*out = MTK_BUS_HOLD;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int mtk_pinctrl_public_arg_to_internal(u32 pub, u32 *out)
++{
++	switch (pub) {
++	case MTK_PIN_ENABLE:
++		*out = MTK_ENABLE;
++		return 0;
++	case MTK_PIN_DISABLE:
++		*out = MTK_DISABLE;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++int mtk_pinctrl_program_bias_by_gpio(unsigned int gpio, u32 pullup, u32 arg)
++{
++	struct mtk_pinctrl *hw, *owner = NULL;
++	const struct mtk_pin_desc *desc;
++	u32 int_pullup, int_arg;
++	int err;
++
++	err = mtk_pinctrl_public_pullup_to_internal(pullup, &int_pullup);
++	if (err)
++		return err;
++	err = mtk_pinctrl_public_arg_to_internal(arg, &int_arg);
++	if (err)
++		return err;
++
++	mutex_lock(&mtk_pinctrl_instances_lock);
++
++	/*
++	 * Pin numbers are zero-based per controller, so refuse rather than
++	 * guess if more than one registered instance covers @gpio.
++	 */
++	list_for_each_entry(hw, &mtk_pinctrl_instances, instance_node) {
++		if (gpio >= hw->soc->npins)
++			continue;
++
++		if (hw->soc->pins[gpio].number != gpio)
++			continue;
++
++		if (owner) {
++			dev_warn_once(hw->dev,
++				      "pin %u also owned by %s, refusing ambiguous bias request\n",
++				      gpio, dev_name(owner->dev));
++			err = -EINVAL;
++			goto out;
++		}
++		owner = hw;
++	}
++
++	if (!owner) {
++		/* No controller yet is a probe-order problem, not a bad pin. */
++		err = list_empty(&mtk_pinctrl_instances) ? -EPROBE_DEFER : -ENODEV;
++		goto out;
++	}
++
++	if (!owner->soc->bias_set_combo) {
++		err = -EOPNOTSUPP;
++		goto out;
++	}
++
++	desc = &owner->soc->pins[gpio];
++	mutex_lock(&owner->pinconf_lock);
++	err = owner->soc->bias_set_combo(owner, desc, int_pullup, int_arg);
++	mutex_unlock(&owner->pinconf_lock);
++
++out:
++	mutex_unlock(&mtk_pinctrl_instances_lock);
++
++	return err;
++}
++EXPORT_SYMBOL_GPL(mtk_pinctrl_program_bias_by_gpio);
++
+ static int mtk_rsel_get_si_unit(struct mtk_pinctrl *hw,
+ 				const struct mtk_pin_desc *desc,
+ 				u32 pullup, u32 rsel_val, u32 *si_unit)
+@@ -872,6 +1038,13 @@ static int mtk_pinconf_bias_get_pu_pd_rsel(struct mtk_pinctrl *hw,
+ 			mtk_rsel_get_si_unit(hw, desc, *pullup, rsel, enable);
+ 		else
+ 			*enable = rsel + MTK_PULL_SET_RSEL_000;
++	} else if (pu == 1 && pd == 1) {
++		/* Keeper (bus-hold) reports pull-up resistance via up-RSEL lookup */
++		*pullup = MTK_BUS_HOLD;
++		if (hw->rsel_si_unit)
++			mtk_rsel_get_si_unit(hw, desc, *pullup, rsel, enable);
++		else
++			*enable = rsel + MTK_PULL_SET_RSEL_000;
+ 	} else {
+ 		err = -EINVAL;
+ 		goto out;
+@@ -904,8 +1077,12 @@ static int mtk_pinconf_bias_get_pu_pd(struct mtk_pinctrl *hw,
+ 	} else if (pu == 0 && pd == 1) {
+ 		*pullup = 0;
+ 		*enable = MTK_ENABLE;
+-	} else
++	} else if (pu == 1 && pd == 1) {
++		*pullup = MTK_BUS_HOLD;
++		*enable = MTK_ENABLE;
++	} else {
+ 		err = -EINVAL;
++	}
+ 
+ out:
+ 	return err;
+diff --git a/drivers/pinctrl/mediatek/pinctrl-mtk-common-v2.h b/drivers/pinctrl/mediatek/pinctrl-mtk-common-v2.h
+index fa7c0ed49..5bb062c62 100644
+--- a/drivers/pinctrl/mediatek/pinctrl-mtk-common-v2.h
++++ b/drivers/pinctrl/mediatek/pinctrl-mtk-common-v2.h
+@@ -10,11 +10,14 @@
+ #define __PINCTRL_MTK_COMMON_V2_H
+ 
+ #include <linux/gpio/driver.h>
++#include <linux/mutex.h>
+ 
+ #define MTK_INPUT      0
+ #define MTK_OUTPUT     1
+ #define MTK_DISABLE    0
+ #define MTK_ENABLE     1
++#define MTK_BUS_HOLD   2
++/* 0 = pull-down, 1 = pull-up, 2 = bus-hold (keeper: PU and PD both on) */
+ #define MTK_PULLDOWN   0
+ #define MTK_PULLUP     1
+ #define MTK_PULL_PU_PD_TYPE		BIT(0)
+@@ -283,7 +286,9 @@ struct mtk_pin_soc {
+ 			     const struct mtk_pin_desc *desc, u32 arg);
+ 	int (*adv_drive_get)(struct mtk_pinctrl *hw,
+ 			     const struct mtk_pin_desc *desc, u32 *val);
+-
++	/* EINTs whose event mask must be cleared so they can wake the SPM */
++	const unsigned int *eint_event_unmask;
++	const unsigned int num_eint_event_unmask;
+ 	/* Specific driver data */
+ 	void				*driver_data;
+ };
+@@ -302,6 +307,15 @@ struct mtk_pinctrl {
+ 	spinlock_t lock;
+ 	/* identify rsel setting by si unit or rsel define in dts node */
+ 	bool rsel_si_unit;
++	struct pinctrl_gpio_range	range;
++	/* Registry node, see mtk_pinctrl_register_instance in common-v2.c */
++	struct list_head		instance_node;
++	/*
++	 * Serialises pinconf_set/get (called under the pinctrl core's
++	 * pctldev mutex) against mtk_pinctrl_program_bias_by_gpio(),
++	 * which bypasses the core. PU and PD are written separately.
++	 */
++	struct mutex			pinconf_lock;
+ };
+ 
+ void mtk_rmw(struct mtk_pinctrl *pctl, u8 i, u32 reg, u32 mask, u32 set);
+@@ -340,6 +354,15 @@ int mtk_pinconf_bias_get_combo(struct mtk_pinctrl *hw,
+ 			      const struct mtk_pin_desc *desc,
+ 			      u32 *pullup, u32 *enable);
+ 
++/*
++ * Internal registration hooks for the cross-driver bias helper.
++ * The public API (mtk_pinctrl_program_bias_by_gpio()) lives in
++ * <linux/soc/mediatek/mtk-pinctrl.h>.  Only mtk_paris_pinctrl_probe()
++ * should call these.
++ */
++void mtk_pinctrl_register_instance(struct mtk_pinctrl *hw);
++void mtk_pinctrl_unregister_instance(struct mtk_pinctrl *hw);
++
+ int mtk_pinconf_drive_set(struct mtk_pinctrl *hw,
+ 			  const struct mtk_pin_desc *desc, u32 arg);
+ int mtk_pinconf_drive_get(struct mtk_pinctrl *hw,
+diff --git a/drivers/pinctrl/mediatek/pinctrl-mtk-mt8901.h b/drivers/pinctrl/mediatek/pinctrl-mtk-mt8901.h
+new file mode 100644
+index 000000000..f8f896216
+--- /dev/null
++++ b/drivers/pinctrl/mediatek/pinctrl-mtk-mt8901.h
+@@ -0,0 +1,2297 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Copyright (C) 2025 MediaTek Inc.
++ *
++ */
++
++#ifndef __PINCTRL_MTK_MT8901_H
++#define __PINCTRL_MTK_MT8901_H
++
++#include "pinctrl-paris.h"
++
++#define INVALID_BASE	0xFF
++
++static const struct mtk_pin_desc mtk_pins_mt8901[] = {
++	MTK_PIN(
++		0, "GPIO0",
++		MTK_EINT_FUNCTION(0, 0),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B:GPIO0"),
++		MTK_FUNCTION(1, "O:ESPI_SCK")
++	),
++	MTK_PIN(
++		1, "GPIO1",
++		MTK_EINT_FUNCTION(0, 1),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO1"),
++		MTK_FUNCTION(1, "B1_ESPI_IO0")
++	),
++	MTK_PIN(
++		2, "GPIO2",
++		MTK_EINT_FUNCTION(0, 2),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO2"),
++		MTK_FUNCTION(1, "B1_ESPI_IO1")
++	),
++	MTK_PIN(
++		3, "GPIO3",
++		MTK_EINT_FUNCTION(0, 3),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO3"),
++		MTK_FUNCTION(1, "B1_ESPI_IO2")
++	),
++	MTK_PIN(
++		4, "GPIO4",
++		MTK_EINT_FUNCTION(0, 4),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO4"),
++		MTK_FUNCTION(1, "B1_ESPI_IO3")
++	),
++	MTK_PIN(
++		5, "GPIO5",
++		MTK_EINT_FUNCTION(0, 5),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO5"),
++		MTK_FUNCTION(1, "O_ESPI_CSN")
++	),
++	MTK_PIN(
++		6, "GPIO6",
++		MTK_EINT_FUNCTION(0, 6),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO6"),
++		MTK_FUNCTION(1, "O_ESPI_RESET_O"),
++		MTK_FUNCTION(2, "I1_ESPI_RESET_I")
++	),
++	MTK_PIN(
++		7, "GPIO7",
++		MTK_EINT_FUNCTION(0, 7),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO7"),
++		MTK_FUNCTION(1, "I1_ESPI_ALERT")
++	),
++	MTK_PIN(
++		8, "GPIO8",
++		MTK_EINT_FUNCTION(0, 8),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO8"),
++		MTK_FUNCTION(1, "B1_I2C_SCL3"),
++		MTK_FUNCTION(2, "B1_DISP_SCL2"),
++		MTK_FUNCTION(4, "O_PMSR_SMAP"),
++		MTK_FUNCTION(6, "O_MD32_0_TXD"),
++		MTK_FUNCTION(7, "O_MD32_1_TXD")
++	),
++	MTK_PIN(
++		9, "GPIO9",
++		MTK_EINT_FUNCTION(0, 9),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO9"),
++		MTK_FUNCTION(1, "B1_I2C_SDA3"),
++		MTK_FUNCTION(2, "B1_DISP_SDA2"),
++		MTK_FUNCTION(4, "O_PMSR_SMAP_MAX"),
++		MTK_FUNCTION(6, "I1_MD32_0_RXD"),
++		MTK_FUNCTION(7, "I1_MD32_1_RXD")
++	),
++	MTK_PIN(
++		10, "GPIO10",
++		MTK_EINT_FUNCTION(0, 10),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO10"),
++		MTK_FUNCTION(1, "B1_I2C_SCL4"),
++		MTK_FUNCTION(2, "B1_DISP_SCL2"),
++		MTK_FUNCTION(4, "O_PMSR_SMAP_MAX_W"),
++		MTK_FUNCTION(6, "O_MD32_0_GPIO0"),
++		MTK_FUNCTION(7, "O_MD32_1_GPIO0")
++	),
++	MTK_PIN(
++		11, "GPIO11",
++		MTK_EINT_FUNCTION(0, 11),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO11"),
++		MTK_FUNCTION(1, "B1_I2C_SDA4"),
++		MTK_FUNCTION(2, "B1_DISP_SDA2")
++	),
++	MTK_PIN(
++		12, "GPIO12",
++		MTK_EINT_FUNCTION(0, 12),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO12"),
++		MTK_FUNCTION(1, "B0_SPMI_M_SCL"),
++		MTK_FUNCTION(2, "B0_TP_GPIO31_AO")
++	),
++	MTK_PIN(
++		13, "GPIO13",
++		MTK_EINT_FUNCTION(0, 13),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO13"),
++		MTK_FUNCTION(1, "B0_SPMI_M_SDA"),
++		MTK_FUNCTION(2, "B0_TP_GPIO6_AO")
++	),
++	MTK_PIN(
++		14, "GPIO14",
++		MTK_EINT_FUNCTION(0, 14),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO14"),
++		MTK_FUNCTION(1, "I0_DPAUX_HPD_IN_2"),
++		MTK_FUNCTION(7, "O_DBG_MON_A0")
++	),
++	MTK_PIN(
++		15, "GPIO15",
++		MTK_EINT_FUNCTION(0, 15),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO15"),
++		MTK_FUNCTION(1, "I0_DPAUX_HPD_IN_3"),
++		MTK_FUNCTION(2, "B0_TP_GPIO25_AO"),
++		MTK_FUNCTION(7, "O_DBG_MON_A1")
++	),
++	MTK_PIN(
++		16, "GPIO16",
++		MTK_EINT_FUNCTION(0, 16),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO16"),
++		MTK_FUNCTION(1, "O_USB4_L_TCPC_RESET"),
++		MTK_FUNCTION(7, "O_DBG_MON_A18")
++	),
++	MTK_PIN(
++		17, "GPIO17",
++		MTK_EINT_FUNCTION(0, 17),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO17"),
++		MTK_FUNCTION(1, "B0_SPMI_P_SCL")
++	),
++	MTK_PIN(
++		18, "GPIO18",
++		MTK_EINT_FUNCTION(0, 18),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO18"),
++		MTK_FUNCTION(1, "B0_SPMI_P_SDA")
++	),
++	MTK_PIN(
++		19, "GPIO19",
++		MTK_EINT_FUNCTION(0, 19),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO19"),
++		MTK_FUNCTION(1, "B0_TP_GPIO29_AO")
++	),
++	MTK_PIN(
++		20, "GPIO20",
++		MTK_EINT_FUNCTION(0, 20),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO20"),
++		MTK_FUNCTION(1, "B0_TP_GPIO30_AO")
++	),
++	MTK_PIN(
++		21, "GPIO21",
++		MTK_EINT_FUNCTION(0, 21),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO21"),
++		MTK_FUNCTION(1, "B1_PROCHOT")
++	),
++	MTK_PIN(
++		22, "GPIO22",
++		MTK_EINT_FUNCTION(0, 22),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO22"),
++		MTK_FUNCTION(1, "I0_RTC32K_CK")
++	),
++	MTK_PIN(
++		23, "GPIO23",
++		MTK_EINT_FUNCTION(0, 23),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO23"),
++		MTK_FUNCTION(1, "B0_TP_GPIO0_AO")
++	),
++	MTK_PIN(
++		24, "GPIO24",
++		MTK_EINT_FUNCTION(0, 24),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO24"),
++		MTK_FUNCTION(2, "B0_TP_GPIO1_AO"),
++		MTK_FUNCTION(3, "O_CMMCLK1"),
++		MTK_FUNCTION(4, "O_SROOT_GPIO_O"),
++		MTK_FUNCTION(5, "O_MD32_10_TXD"),
++		MTK_FUNCTION(6, "O_MD32_11_TXD"),
++		MTK_FUNCTION(7, "O_DBG_MON_A3")
++	),
++	MTK_PIN(
++		25, "GPIO25",
++		MTK_EINT_FUNCTION(0, 25),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO25"),
++		MTK_FUNCTION(1, "B0_TP_GPIO2_AO"),
++		MTK_FUNCTION(2, "I0_VBUSVALID_0P"),
++		MTK_FUNCTION(4, "I0_SROOT_GPIO_I"),
++		MTK_FUNCTION(5, "I1_MD32_10_RXD"),
++		MTK_FUNCTION(6, "I1_MD32_11_RXD"),
++		MTK_FUNCTION(7, "O_DBG_MON_A4")
++	),
++	MTK_PIN(
++		26, "GPIO26",
++		MTK_EINT_FUNCTION(0, 26),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO26"),
++		MTK_FUNCTION(1, "B0_TP_GPIO3_AO"),
++		MTK_FUNCTION(5, "O_MD32_12_TXD"),
++		MTK_FUNCTION(6, "O_MD32_13_TXD"),
++		MTK_FUNCTION(7, "O_DBG_MON_A5")
++	),
++	MTK_PIN(
++		27, "GPIO27",
++		MTK_EINT_FUNCTION(0, 27),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO27"),
++		MTK_FUNCTION(1, "B0_TP_GPIO4_AO"),
++		MTK_FUNCTION(5, "I1_MD32_12_RXD"),
++		MTK_FUNCTION(6, "I1_MD32_13_RXD"),
++		MTK_FUNCTION(7, "O_DBG_MON_A6")
++	),
++	MTK_PIN(
++		28, "GPIO28",
++		MTK_EINT_FUNCTION(0, 28),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO28"),
++		MTK_FUNCTION(1, "B0_TP_GPIO5_AO"),
++		MTK_FUNCTION(5, "O_MD32_12_GPIO0"),
++		MTK_FUNCTION(6, "O_MD32_13_GPIO0"),
++		MTK_FUNCTION(7, "O_DBG_MON_A7")
++	),
++	MTK_PIN(
++		29, "GPIO29",
++		MTK_EINT_FUNCTION(0, 29),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO29"),
++		MTK_FUNCTION(1, "B1_THERMTRIP")
++	),
++	MTK_PIN(
++		30, "GPIO30",
++		MTK_EINT_FUNCTION(0, 30),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO30"),
++		MTK_FUNCTION(1, "B0_TP_GPIO7_AO"),
++		MTK_FUNCTION(2, "O_CMMCLK0"),
++		MTK_FUNCTION(4, "I0_CLUSTER0_SLV_CPUEB_JTAG_TRSTN"),
++		MTK_FUNCTION(5, "I0_CLUSTER1_SLV_CPUEB_JTAG_TRSTN"),
++		MTK_FUNCTION(6, "I0_OSROOT_GPIO_I"),
++		MTK_FUNCTION(7, "O_DBG_MON_A8")
++	),
++	MTK_PIN(
++		31, "GPIO31",
++		MTK_EINT_FUNCTION(0, 31),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO31"),
++		MTK_FUNCTION(1, "B0_TP_GPIO8_AO"),
++		MTK_FUNCTION(2, "O_CMMCLK1"),
++		MTK_FUNCTION(4, "I1_CLUSTER0_SLV_CPUEB_JTAG_TMS"),
++		MTK_FUNCTION(5, "I1_CLUSTER1_SLV_CPUEB_JTAG_TMS"),
++		MTK_FUNCTION(6, "O_OSROOT_GPIO_O"),
++		MTK_FUNCTION(7, "O_DBG_MON_A9")
++	),
++	MTK_PIN(
++		32, "GPIO32",
++		MTK_EINT_FUNCTION(0, 32),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO32"),
++		MTK_FUNCTION(1, "B0_TP_GPIO9_AO"),
++		MTK_FUNCTION(5, "O_SROOT_UTX"),
++		MTK_FUNCTION(6, "I1_TP_UCTS1_VLP"),
++		MTK_FUNCTION(7, "O_DBG_MON_A10")
++	),
++	MTK_PIN(
++		33, "GPIO33",
++		MTK_EINT_FUNCTION(0, 33),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO33"),
++		MTK_FUNCTION(1, "B0_TP_GPIO10_AO"),
++		MTK_FUNCTION(2, "O_CMMCLK2"),
++		MTK_FUNCTION(3, "I0_VBUSVALID_1P"),
++		MTK_FUNCTION(4, "I1_CLUSTER0_SLV_CPUEB_JTAG_TCK"),
++		MTK_FUNCTION(5, "I1_CLUSTER1_SLV_CPUEB_JTAG_TCK"),
++		MTK_FUNCTION(6, "I0_SROOT_TCK"),
++		MTK_FUNCTION(7, "I0_OSROOT_TCK")
++	),
++	MTK_PIN(
++		34, "GPIO34",
++		MTK_EINT_FUNCTION(0, 34),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO34"),
++		MTK_FUNCTION(1, "B0_TP_GPIO11_AO"),
++		MTK_FUNCTION(2, "O_CMMCLK4"),
++		MTK_FUNCTION(3, "I0_VBUSVALID_3P"),
++		MTK_FUNCTION(4, "I1_CLUSTER0_SLV_CPUEB_JTAG_TDI"),
++		MTK_FUNCTION(5, "I1_CLUSTER1_SLV_CPUEB_JTAG_TDI"),
++		MTK_FUNCTION(6, "I0_SROOT_TDI"),
++		MTK_FUNCTION(7, "I0_OSROOT_TDI")
++	),
++	MTK_PIN(
++		35, "GPIO35",
++		MTK_EINT_FUNCTION(0, 35),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO35"),
++		MTK_FUNCTION(1, "B0_TP_GPIO12_AO"),
++		MTK_FUNCTION(2, "O_SCP_PWM_1_VLP"),
++		MTK_FUNCTION(4, "O_CLUSTER0_SLV_CPUEB_JTAG_TDO"),
++		MTK_FUNCTION(5, "O_CLUSTER1_SLV_CPUEB_JTAG_TDO"),
++		MTK_FUNCTION(6, "O_SROOT_TDO"),
++		MTK_FUNCTION(7, "O_OSROOT_TDO")
++	),
++	MTK_PIN(
++		36, "GPIO36",
++		MTK_EINT_FUNCTION(0, 36),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO36"),
++		MTK_FUNCTION(1, "B0_TP_GPIO22_AO"),
++		MTK_FUNCTION(5, "I1_SROOT_URX"),
++		MTK_FUNCTION(6, "O_TP_URTS1_VLP"),
++		MTK_FUNCTION(7, "O_DBG_MON_A31")
++	),
++	MTK_PIN(
++		37, "GPIO37",
++		MTK_EINT_FUNCTION(0, 37),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO37"),
++		MTK_FUNCTION(1, "B0_TP_GPIO23_AO"),
++		MTK_FUNCTION(2, "O_CMMCLK3"),
++		MTK_FUNCTION(4, "O_SCP_PWM_2_VLP"),
++		MTK_FUNCTION(6, "O_MD32_5_GPIO0"),
++		MTK_FUNCTION(7, "O_DBG_MON_A11")
++	),
++	MTK_PIN(
++		38, "GPIO38",
++		MTK_EINT_FUNCTION(0, 38),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO38"),
++		MTK_FUNCTION(1, "B0_TP_GPIO24_AO"),
++		MTK_FUNCTION(2, "O_SCP_VREQ_VAO")
++	),
++	MTK_PIN(
++		39, "GPIO39",
++		MTK_EINT_FUNCTION(0, 39),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO39"),
++		MTK_FUNCTION(1, "B0_TP_GPIO13_AO"),
++		MTK_FUNCTION(2, "O_SCP_PWM_2_VLP"),
++		MTK_FUNCTION(3, "O_CMMCLK0"),
++		MTK_FUNCTION(4, "I0_VBUSVALID_2P"),
++		MTK_FUNCTION(5, "O_MD32_10_GPIO0"),
++		MTK_FUNCTION(6, "I0_SROOT_TMS"),
++		MTK_FUNCTION(7, "I0_OSROOT_TMS")
++	),
++	MTK_PIN(
++		40, "GPIO40",
++		MTK_EINT_FUNCTION(0, 40),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO40"),
++		MTK_FUNCTION(1, "B0_TP_GPIO14_AO"),
++		MTK_FUNCTION(2, "I0_VBUSVALID_1P"),
++		MTK_FUNCTION(3, "O_URTS2"),
++		MTK_FUNCTION(4, "O_TP_URTS2_VLP"),
++		MTK_FUNCTION(5, "O_SPMI_P_TRIG_FLAG"),
++		MTK_FUNCTION(6, "I1_MD32_5_RXD"),
++		MTK_FUNCTION(7, "O_DBG_MON_A13")
++	),
++	MTK_PIN(
++		41, "GPIO41",
++		MTK_EINT_FUNCTION(0, 41),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO41"),
++		MTK_FUNCTION(1, "B0_TP_GPIO15_AO"),
++		MTK_FUNCTION(2, "I0_VBUSVALID_0P"),
++		MTK_FUNCTION(3, "I1_UCTS2"),
++		MTK_FUNCTION(4, "I1_TP_UCTS2_VLP"),
++		MTK_FUNCTION(5, "O_SPMI_S_TRIG_FLAG"),
++		MTK_FUNCTION(6, "O_MD32_5_TXD"),
++		MTK_FUNCTION(7, "O_DBG_MON_A12")
++	),
++	MTK_PIN(
++		42, "GPIO42",
++		MTK_EINT_FUNCTION(0, 42),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO42"),
++		MTK_FUNCTION(1, "B0_TP_GPIO16_AO"),
++		MTK_FUNCTION(2, "O_CMMCLK3"),
++		MTK_FUNCTION(3, "O_UTXD2"),
++		MTK_FUNCTION(4, "O_TP_UTXD2_VLP"),
++		MTK_FUNCTION(5, "O_SPMI_M_TRIG_FLAG"),
++		MTK_FUNCTION(6, "I0_SROOT_NTRST"),
++		MTK_FUNCTION(7, "I0_OSROOT_NTRST")
++	),
++	MTK_PIN(
++		43, "GPIO43",
++		MTK_EINT_FUNCTION(0, 43),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO43"),
++		MTK_FUNCTION(1, "B0_TP_GPIO17_AO"),
++		MTK_FUNCTION(2, "O_CMMCLK4"),
++		MTK_FUNCTION(3, "I1_URXD2"),
++		MTK_FUNCTION(4, "I1_TP_URXD2_VLP"),
++		MTK_FUNCTION(5, "O_MD32_4_TXD"),
++		MTK_FUNCTION(6, "O_MD32PCM_UTXD_AO_VLP")
++	),
++	MTK_PIN(
++		44, "GPIO44",
++		MTK_EINT_FUNCTION(0, 44),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO44"),
++		MTK_FUNCTION(1, "B0_TP_GPIO18_AO"),
++		MTK_FUNCTION(2, "I1_TP_UCTS2_VLP"),
++		MTK_FUNCTION(3, "I1_UCTS2"),
++		MTK_FUNCTION(5, "I1_MD32_4_RXD"),
++		MTK_FUNCTION(6, "I1_MD32PCM_URXD_AO_VLP")
++	),
++	MTK_PIN(
++		45, "GPIO45",
++		MTK_EINT_FUNCTION(0, 45),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO45"),
++		MTK_FUNCTION(1, "B0_TP_GPIO19_AO"),
++		MTK_FUNCTION(2, "O_TP_URTS2_VLP"),
++		MTK_FUNCTION(3, "O_URTS2"),
++		MTK_FUNCTION(5, "O_MD32_4_GPIO0"),
++		MTK_FUNCTION(6, "O_MD32_11_GPIO0")
++	),
++	MTK_PIN(
++		46, "GPIO46",
++		MTK_EINT_FUNCTION(0, 46),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO46"),
++		MTK_FUNCTION(1, "B0_TP_GPIO20_AO"),
++		MTK_FUNCTION(2, "I0_VBUSVALID_2P"),
++		MTK_FUNCTION(3, "O_SCP_VREQ_VAO"),
++		MTK_FUNCTION(4, "O_SCP_PWM_1_VLP"),
++		MTK_FUNCTION(5, "O_SROOT_GPIO_O"),
++		MTK_FUNCTION(6, "O_OSROOT_GPIO_O")
++	),
++	MTK_PIN(
++		47, "GPIO47",
++		MTK_EINT_FUNCTION(0, 47),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO47"),
++		MTK_FUNCTION(1, "B0_TP_GPIO21_AO"),
++		MTK_FUNCTION(2, "I0_VBUSVALID_3P"),
++		MTK_FUNCTION(3, "O_CMMCLK2"),
++		MTK_FUNCTION(5, "I0_SROOT_GPIO_I"),
++		MTK_FUNCTION(6, "I0_OSROOT_GPIO_I"),
++		MTK_FUNCTION(7, "O_DBG_MON_A2")
++	),
++	MTK_PIN(
++		48, "GPIO48",
++		MTK_EINT_FUNCTION(0, 48),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO48"),
++		MTK_FUNCTION(1, "O_UTXD0"),
++		MTK_FUNCTION(2, "O_TP_UTXD1_VLP"),
++		MTK_FUNCTION(6, "O_ADSP_UTXD0"),
++		MTK_FUNCTION(7, "O_DBG_MON_A19")
++	),
++	MTK_PIN(
++		49, "GPIO49",
++		MTK_EINT_FUNCTION(0, 49),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO49"),
++		MTK_FUNCTION(1, "I1_URXD0"),
++		MTK_FUNCTION(2, "I1_TP_URXD1_VLP"),
++		MTK_FUNCTION(6, "I1_ADSP_URXD0"),
++		MTK_FUNCTION(7, "O_DBG_MON_A20")
++	),
++	MTK_PIN(
++		50, "GPIO50",
++		MTK_EINT_FUNCTION(0, 50),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO50"),
++		MTK_FUNCTION(1, "O_TP_UTXD2_VLP"),
++		MTK_FUNCTION(2, "O_UTXD2"),
++		MTK_FUNCTION(4, "B0_TP_GPIO26_AO"),
++		MTK_FUNCTION(5, "O_TP_UTXD1_VLP"),
++		MTK_FUNCTION(7, "O_SROOT_UTX")
++	),
++	MTK_PIN(
++		51, "GPIO51",
++		MTK_EINT_FUNCTION(0, 51),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO51"),
++		MTK_FUNCTION(1, "I1_TP_URXD2_VLP"),
++		MTK_FUNCTION(2, "I1_URXD2"),
++		MTK_FUNCTION(4, "B0_TP_GPIO27_AO"),
++		MTK_FUNCTION(5, "I1_TP_URXD1_VLP"),
++		MTK_FUNCTION(7, "I1_SROOT_URX")
++	),
++	MTK_PIN(
++		52, "GPIO52",
++		MTK_EINT_FUNCTION(0, 52),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO52"),
++		MTK_FUNCTION(1, "B1_USB4_L_PD_SCL"),
++		MTK_FUNCTION(7, "O_ADSP_UTXD0")
++	),
++	MTK_PIN(
++		53, "GPIO53",
++		MTK_EINT_FUNCTION(0, 53),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO53"),
++		MTK_FUNCTION(1, "B1_USB4_L_PD_SDA"),
++		MTK_FUNCTION(5, "O_MD32_7_TXD"),
++		MTK_FUNCTION(6, "O_MD32_6_TXD"),
++		MTK_FUNCTION(7, "I1_ADSP_URXD0")
++	),
++	MTK_PIN(
++		54, "GPIO54",
++		MTK_EINT_FUNCTION(0, 54),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO54"),
++		MTK_FUNCTION(1, "B1_USB4_R_PD_SCL"),
++		MTK_FUNCTION(4, "I1_CKM_SCL"),
++		MTK_FUNCTION(5, "I1_MD32_7_RXD"),
++		MTK_FUNCTION(6, "I1_USB4_L_PAR_SCL"),
++		MTK_FUNCTION(7, "O_PBUD_CTRL_UTXD_AO_VLP")
++	),
++	MTK_PIN(
++		55, "GPIO55",
++		MTK_EINT_FUNCTION(0, 55),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO55"),
++		MTK_FUNCTION(1, "B1_USB4_R_PD_SDA"),
++		MTK_FUNCTION(4, "B1_CKM_SDA"),
++		MTK_FUNCTION(5, "O_MD32_7_GPIO0"),
++		MTK_FUNCTION(6, "B1_USB4_L_PAR_SDA"),
++		MTK_FUNCTION(7, "I1_PBUD_CTRL_URXD_AO_VLP")
++	),
++	MTK_PIN(
++		56, "GPIO56",
++		MTK_EINT_FUNCTION(0, 56),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO56"),
++		MTK_FUNCTION(1, "B0_SPMI_S_SCL")
++	),
++	MTK_PIN(
++		57, "GPIO57",
++		MTK_EINT_FUNCTION(0, 57),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO57"),
++		MTK_FUNCTION(1, "B0_SPMI_S_SDA")
++	),
++	MTK_PIN(
++		58, "GPIO58",
++		MTK_EINT_FUNCTION(0, 58),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO58"),
++		MTK_FUNCTION(1, "O_WATCHDOG")
++	),
++	MTK_PIN(
++		59, "GPIO59",
++		MTK_EINT_FUNCTION(0, 59),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO59"),
++		MTK_FUNCTION(1, "B0_PAD_RESET_DRAM_0")
++	),
++	MTK_PIN(
++		60, "GPIO60",
++		MTK_EINT_FUNCTION(0, 60),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO60"),
++		MTK_FUNCTION(1, "B1_I2C_SCL0"),
++		MTK_FUNCTION(5, "O_MD32_2_TXD"),
++		MTK_FUNCTION(6, "O_MD32_3_TXD")
++	),
++	MTK_PIN(
++		61, "GPIO61",
++		MTK_EINT_FUNCTION(0, 61),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO61"),
++		MTK_FUNCTION(1, "B1_I2C_SDA0"),
++		MTK_FUNCTION(5, "I1_MD32_2_RXD"),
++		MTK_FUNCTION(6, "I1_MD32_3_RXD")
++	),
++	MTK_PIN(
++		62, "GPIO62",
++		MTK_EINT_FUNCTION(0, 62),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO62"),
++		MTK_FUNCTION(1, "I0_DMIC0_DAT"),
++		MTK_FUNCTION(6, "O_TP_UTXD1_VLP"),
++		MTK_FUNCTION(7, "O_DBG_MON_B0")
++	),
++	MTK_PIN(
++		63, "GPIO63",
++		MTK_EINT_FUNCTION(0, 63),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO63"),
++		MTK_FUNCTION(1, "O_DMIC0_CLK"),
++		MTK_FUNCTION(6, "I1_TP_URXD1_VLP"),
++		MTK_FUNCTION(7, "O_DBG_MON_B1")
++	),
++	MTK_PIN(
++		64, "GPIO64",
++		MTK_EINT_FUNCTION(0, 64),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO64"),
++		MTK_FUNCTION(1, "I0_DMIC1_DAT"),
++		MTK_FUNCTION(5, "O_MD32_2_GPIO0"),
++		MTK_FUNCTION(6, "O_MD32_3_GPIO0"),
++		MTK_FUNCTION(7, "O_DBG_MON_B2")
++	),
++	MTK_PIN(
++		65, "GPIO65",
++		MTK_EINT_FUNCTION(0, 65),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO65"),
++		MTK_FUNCTION(1, "O_DMIC1_CLK"),
++		MTK_FUNCTION(7, "O_DBG_MON_B3")
++	),
++	MTK_PIN(
++		66, "GPIO66",
++		MTK_EINT_FUNCTION(0, 66),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO66"),
++		MTK_FUNCTION(1, "O_SOUNDWIRE0_CK"),
++		MTK_FUNCTION(3, "I1_TP_UCTS0_VLP"),
++		MTK_FUNCTION(4, "O_SPI_HID_IRQ_S_MON0"),
++		MTK_FUNCTION(7, "O_VADSP_UTXD0")
++	),
++	MTK_PIN(
++		67, "GPIO67",
++		MTK_EINT_FUNCTION(0, 67),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO67"),
++		MTK_FUNCTION(1, "B0_SOUNDWIRE0_D0"),
++		MTK_FUNCTION(3, "O_TP_URTS0_VLP"),
++		MTK_FUNCTION(7, "I1_VADSP_URXD0")
++	),
++	MTK_PIN(
++		68, "GPIO68",
++		MTK_EINT_FUNCTION(0, 68),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO68"),
++		MTK_FUNCTION(1, "O_SCP_PWM_0_VLP"),
++		MTK_FUNCTION(2, "O_PWM_VLP"),
++		MTK_FUNCTION(3, "B0_TP_GPIO28_AO")
++	),
++	MTK_PIN(
++		69, "GPIO69",
++		MTK_EINT_FUNCTION(0, 69),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO69"),
++		MTK_FUNCTION(1, "B0_PAD_RESET_DRAM_8")
++	),
++	MTK_PIN(
++		70, "GPIO70",
++		MTK_EINT_FUNCTION(0, 70),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO70"),
++		MTK_FUNCTION(1, "B1_SCP_SCL0"),
++		MTK_FUNCTION(4, "I0_VADSP_JTAG0_TCK"),
++		MTK_FUNCTION(5, "I1_PCIE4_USB3_PAR_SCL"),
++		MTK_FUNCTION(6, "I1_SCP_JTAG0_TCK_VLP"),
++		MTK_FUNCTION(7, "B1_SROOT_SCL")
++	),
++	MTK_PIN(
++		71, "GPIO71",
++		MTK_EINT_FUNCTION(0, 71),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO71"),
++		MTK_FUNCTION(1, "B1_SCP_SDA0"),
++		MTK_FUNCTION(4, "I1_VADSP_JTAG0_TMS"),
++		MTK_FUNCTION(5, "B1_PCIE4_USB3_PAR_SDA"),
++		MTK_FUNCTION(6, "B1_SCP_JTAG0_TMS_VLP"),
++		MTK_FUNCTION(7, "B1_SROOT_SDA")
++	),
++	MTK_PIN(
++		72, "GPIO72",
++		MTK_EINT_FUNCTION(0, 72),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO72"),
++		MTK_FUNCTION(1, "B1_SCP_SCL2"),
++		MTK_FUNCTION(2, "B1_I3C_HCI_AO_SCL"),
++		MTK_FUNCTION(4, "I1_VADSP_JTAG0_TDI"),
++		MTK_FUNCTION(5, "I1_PCIE5_PAR_SCL"),
++		MTK_FUNCTION(6, "I1_SCP_JTAG0_TDI_VLP"),
++		MTK_FUNCTION(7, "O_OSROOT_UTX")
++	),
++	MTK_PIN(
++		73, "GPIO73",
++		MTK_EINT_FUNCTION(0, 73),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO73"),
++		MTK_FUNCTION(1, "B1_SCP_SDA2"),
++		MTK_FUNCTION(2, "B1_I3C_HCI_AO_SDA"),
++		MTK_FUNCTION(4, "O_VADSP_JTAG0_TDO"),
++		MTK_FUNCTION(5, "B1_PCIE5_PAR_SDA"),
++		MTK_FUNCTION(6, "O_SCP_JTAG0_TDO_VLP"),
++		MTK_FUNCTION(7, "I1_OSROOT_URX")
++	),
++	MTK_PIN(
++		74, "GPIO74",
++		MTK_EINT_FUNCTION(0, 74),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO74"),
++		MTK_FUNCTION(1, "I0_SCP_SPIS0_SCL"),
++		MTK_FUNCTION(2, "O_SPI2_CLK"),
++		MTK_FUNCTION(3, "O_SCP_SPIM0_CK"),
++		MTK_FUNCTION(4, "I1_SPM_JTAG_TCK_VLP"),
++		MTK_FUNCTION(5, "I1_SSPM_JTAG_TCK_VLP"),
++		MTK_FUNCTION(6, "I1_PBUD_CTRL_JTAG_TCK_VLP"),
++		MTK_FUNCTION(7, "I0_OSROOT_TCK")
++	),
++	MTK_PIN(
++		75, "GPIO75",
++		MTK_EINT_FUNCTION(0, 75),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO75"),
++		MTK_FUNCTION(1, "B0_SCP_SPIS0_SIO0"),
++		MTK_FUNCTION(2, "B0_SPI2_MI"),
++		MTK_FUNCTION(3, "B0_SCP_SPIM0_SIO0"),
++		MTK_FUNCTION(4, "I1_SPM_JTAG_TDI_VLP"),
++		MTK_FUNCTION(5, "I1_SSPM_JTAG_TDI_VLP"),
++		MTK_FUNCTION(6, "I1_PBUD_CTRL_JTAG_TDI_VLP"),
++		MTK_FUNCTION(7, "I0_OSROOT_TDI")
++	),
++	MTK_PIN(
++		76, "GPIO76",
++		MTK_EINT_FUNCTION(0, 76),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO76"),
++		MTK_FUNCTION(1, "B0_SCP_SPIS0_SIO1"),
++		MTK_FUNCTION(2, "B0_SPI2_MO"),
++		MTK_FUNCTION(3, "B0_SCP_SPIM0_SIO1"),
++		MTK_FUNCTION(4, "B1_SPM_JTAG_TDO_VLP"),
++		MTK_FUNCTION(5, "O_SSPM_JTAG_TDO_VLP"),
++		MTK_FUNCTION(6, "O_PBUD_CTRL_JTAG_TDO_VLP"),
++		MTK_FUNCTION(7, "O_OSROOT_TDO")
++	),
++	MTK_PIN(
++		77, "GPIO77",
++		MTK_EINT_FUNCTION(0, 77),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO77"),
++		MTK_FUNCTION(1, "B0_SCP_SPIS0_SIO2"),
++		MTK_FUNCTION(2, "B0_SPI2_WP"),
++		MTK_FUNCTION(3, "B0_SCP_SPIM0_SIO2"),
++		MTK_FUNCTION(4, "I1_SPM_JTAG_TMS_VLP"),
++		MTK_FUNCTION(5, "I1_SSPM_JTAG_TMS_VLP"),
++		MTK_FUNCTION(6, "I1_PBUD_CTRL_JTAG_TMS_VLP"),
++		MTK_FUNCTION(7, "I0_OSROOT_TMS")
++	),
++	MTK_PIN(
++		78, "GPIO78",
++		MTK_EINT_FUNCTION(0, 78),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO78"),
++		MTK_FUNCTION(1, "B0_SCP_SPIS0_SIO3"),
++		MTK_FUNCTION(2, "B0_SPI2_HOLD"),
++		MTK_FUNCTION(3, "B0_SCP_SPIM0_SIO3"),
++		MTK_FUNCTION(4, "I0_SPM_JTAG_TRSTN_VLP"),
++		MTK_FUNCTION(5, "I0_SSPM_JTAG_TRSTN_VLP"),
++		MTK_FUNCTION(6, "I0_PBUD_CTRL_JTAG_TRSTN_VLP"),
++		MTK_FUNCTION(7, "I0_OSROOT_NTRST")
++	),
++	MTK_PIN(
++		79, "GPIO79",
++		MTK_EINT_FUNCTION(0, 79),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO79"),
++		MTK_FUNCTION(1, "I1_SCP_SPIS0_CS"),
++		MTK_FUNCTION(2, "O_SPI2_CSB"),
++		MTK_FUNCTION(3, "O_SCP_SPIM0_CS"),
++		MTK_FUNCTION(4, "I1_VADSP_JTAG0_TRSTN"),
++		MTK_FUNCTION(6, "I0_SCP_JTAG0_TRSTN_VLP")
++	),
++	MTK_PIN(
++		80, "GPIO80",
++		MTK_EINT_FUNCTION(0, 80),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO80"),
++		MTK_FUNCTION(1, "O_SPI0_CLK"),
++		MTK_FUNCTION(2, "B0_SPI0_OSROOT_CLK"),
++		MTK_FUNCTION(4, "I1_SSPM_JTAG_TCK_VLP"),
++		MTK_FUNCTION(5, "I0_VADSP_JTAG0_TCK"),
++		MTK_FUNCTION(6, "I1_SPM_JTAG_TCK_VLP"),
++		MTK_FUNCTION(7, "I1_SCP_JTAG0_TCK_VLP")
++	),
++	MTK_PIN(
++		81, "GPIO81",
++		MTK_EINT_FUNCTION(0, 81),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO81"),
++		MTK_FUNCTION(1, "B0_SPI0_MI"),
++		MTK_FUNCTION(2, "I0_SPI0_OSROOT_MI"),
++		MTK_FUNCTION(4, "I1_SSPM_JTAG_TDI_VLP"),
++		MTK_FUNCTION(5, "I1_VADSP_JTAG0_TDI"),
++		MTK_FUNCTION(6, "I1_SPM_JTAG_TDI_VLP"),
++		MTK_FUNCTION(7, "I1_SCP_JTAG0_TDI_VLP")
++	),
++	MTK_PIN(
++		82, "GPIO82",
++		MTK_EINT_FUNCTION(0, 82),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO82"),
++		MTK_FUNCTION(1, "B0_SPI0_MO"),
++		MTK_FUNCTION(2, "O_SPI0_OSROOT_MO"),
++		MTK_FUNCTION(4, "O_SSPM_JTAG_TDO_VLP"),
++		MTK_FUNCTION(5, "O_VADSP_JTAG0_TDO"),
++		MTK_FUNCTION(6, "B1_SPM_JTAG_TDO_VLP"),
++		MTK_FUNCTION(7, "O_SCP_JTAG0_TDO_VLP")
++	),
++	MTK_PIN(
++		83, "GPIO83",
++		MTK_EINT_FUNCTION(0, 83),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO83"),
++		MTK_FUNCTION(1, "O_SPI0_CSB0"),
++		MTK_FUNCTION(2, "O_SPI0_OSROOT_CSB"),
++		MTK_FUNCTION(4, "I1_SSPM_JTAG_TMS_VLP"),
++		MTK_FUNCTION(5, "I1_VADSP_JTAG0_TMS"),
++		MTK_FUNCTION(6, "I1_SPM_JTAG_TMS_VLP"),
++		MTK_FUNCTION(7, "B1_SCP_JTAG0_TMS_VLP")
++	),
++	MTK_PIN(
++		84, "GPIO84",
++		MTK_EINT_FUNCTION(0, 84),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO84"),
++		MTK_FUNCTION(1, "O_SPI0_CSB1"),
++		MTK_FUNCTION(4, "I0_SSPM_JTAG_TRSTN_VLP"),
++		MTK_FUNCTION(5, "I1_VADSP_JTAG0_TRSTN"),
++		MTK_FUNCTION(6, "I0_SPM_JTAG_TRSTN_VLP"),
++		MTK_FUNCTION(7, "I0_SCP_JTAG0_TRSTN_VLP")
++	),
++	MTK_PIN(
++		85, "GPIO85",
++		MTK_EINT_FUNCTION(0, 85),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO85"),
++		MTK_FUNCTION(1, "O_DISP_PWM"),
++		MTK_FUNCTION(4, "B1_U4CP_JTAG_TMS"),
++		MTK_FUNCTION(5, "I0_CLUSTER0_UDI_TDI_1"),
++		MTK_FUNCTION(6, "I0_CLUSTER1_UDI_TDI_1"),
++		MTK_FUNCTION(7, "O_DBG_MON_A21")
++	),
++	MTK_PIN(
++		86, "GPIO86",
++		MTK_EINT_FUNCTION(0, 86),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO86"),
++		MTK_FUNCTION(1, "O_DISP_BL_EN"),
++		MTK_FUNCTION(4, "I1_U4CP_JTAG_TDI"),
++		MTK_FUNCTION(5, "O_CLUSTER0_UDI_TDO_1"),
++		MTK_FUNCTION(6, "O_CLUSTER1_UDI_TDO_1"),
++		MTK_FUNCTION(7, "O_DBG_MON_A22")
++	),
++	MTK_PIN(
++		87, "GPIO87",
++		MTK_EINT_FUNCTION(0, 87),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO87"),
++		MTK_FUNCTION(1, "B0_DISP_GPIO_N_1"),
++		MTK_FUNCTION(4, "O_U4CP_JTAG_TDO"),
++		MTK_FUNCTION(5, "I0_CLUSTER0_UDI_TDI_2"),
++		MTK_FUNCTION(6, "I0_CLUSTER1_UDI_TDI_2"),
++		MTK_FUNCTION(7, "O_DBG_MON_A23")
++	),
++	MTK_PIN(
++		88, "GPIO88",
++		MTK_EINT_FUNCTION(0, 88),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO88"),
++		MTK_FUNCTION(1, "B1_DISP_SCL1"),
++		MTK_FUNCTION(4, "I1_U4CP_JTAG_TCK"),
++		MTK_FUNCTION(5, "I1_EDP0_SCL"),
++		MTK_FUNCTION(6, "I1_HDMITX_DBG_I2C_SCL")
++	),
++	MTK_PIN(
++		89, "GPIO89",
++		MTK_EINT_FUNCTION(0, 89),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO89"),
++		MTK_FUNCTION(1, "B1_DISP_SDA1"),
++		MTK_FUNCTION(4, "I0_U4CP_JTAG_TRSTN"),
++		MTK_FUNCTION(5, "B1_EDP0_SDA"),
++		MTK_FUNCTION(6, "B1_HDMITX_DBG_I2C_SDA")
++	),
++	MTK_PIN(
++		90, "GPIO90",
++		MTK_EINT_FUNCTION(0, 90),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO90"),
++		MTK_FUNCTION(1, "B0_DISP_GPIO_N2"),
++		MTK_FUNCTION(4, "O_CLKM0_C"),
++		MTK_FUNCTION(5, "O_CLUSTER0_UDI_TDO_2"),
++		MTK_FUNCTION(6, "O_CLUSTER1_UDI_TDO_2"),
++		MTK_FUNCTION(7, "O_DBG_MON_A24")
++	),
++	MTK_PIN(
++		91, "GPIO91",
++		MTK_EINT_FUNCTION(0, 91),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO91"),
++		MTK_FUNCTION(1, "I0_DPAUX_HPD_IN_4"),
++		MTK_FUNCTION(4, "O_CLKM1_C"),
++		MTK_FUNCTION(5, "I0_CLUSTER0_UDI_TDI_3"),
++		MTK_FUNCTION(6, "I0_CLUSTER1_UDI_TDI_3"),
++		MTK_FUNCTION(7, "O_DBG_MON_A25")
++	),
++	MTK_PIN(
++		92, "GPIO92",
++		MTK_EINT_FUNCTION(0, 92),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO92"),
++		MTK_FUNCTION(1, "B1_I2C_SCL5"),
++		MTK_FUNCTION(2, "O_TP_UTXD0_VLP"),
++		MTK_FUNCTION(3, "O_SSPM_UTXD_AO_VLP"),
++		MTK_FUNCTION(4, "O_TSFDC_FOUT"),
++		MTK_FUNCTION(5, "O_CLUSTER0_UDI_TDO_3"),
++		MTK_FUNCTION(6, "O_CLUSTER1_UDI_TDO_3"),
++		MTK_FUNCTION(7, "O_DBG_MON_A26")
++	),
++	MTK_PIN(
++		93, "GPIO93",
++		MTK_EINT_FUNCTION(0, 93),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO93"),
++		MTK_FUNCTION(1, "B1_I2C_SDA5"),
++		MTK_FUNCTION(2, "I1_TP_URXD0_VLP"),
++		MTK_FUNCTION(3, "I1_SSPM_URXD_AO_VLP"),
++		MTK_FUNCTION(4, "O_TSFDC_SDO"),
++		MTK_FUNCTION(5, "I0_CLUSTER0_UDI_TDI_4"),
++		MTK_FUNCTION(6, "I0_CLUSTER1_UDI_TDI_4"),
++		MTK_FUNCTION(7, "O_DBG_MON_A27")
++	),
++	MTK_PIN(
++		94, "GPIO94",
++		MTK_EINT_FUNCTION(0, 94),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO94"),
++		MTK_FUNCTION(1, "O_CMFLASH0"),
++		MTK_FUNCTION(4, "I0_TSFDC_26M"),
++		MTK_FUNCTION(5, "O_CLUSTER0_UDI_TDO_4"),
++		MTK_FUNCTION(6, "O_CLUSTER1_UDI_TDO_4"),
++		MTK_FUNCTION(7, "O_DBG_MON_A28")
++	),
++	MTK_PIN(
++		95, "GPIO95",
++		MTK_EINT_FUNCTION(0, 95),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO95"),
++		MTK_FUNCTION(1, "O_CMFLASH1"),
++		MTK_FUNCTION(4, "I0_TSFDC_SCF"),
++		MTK_FUNCTION(5, "I0_CLUSTER0_UDI_TDI_5"),
++		MTK_FUNCTION(6, "I0_CLUSTER1_UDI_TDI_5"),
++		MTK_FUNCTION(7, "O_DBG_MON_A29")
++	),
++	MTK_PIN(
++		96, "GPIO96",
++		MTK_EINT_FUNCTION(0, 96),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO96"),
++		MTK_FUNCTION(1, "O_CMVREF0"),
++		MTK_FUNCTION(2, "O_CMFLASH1"),
++		MTK_FUNCTION(4, "I0_TSFDC_SCK"),
++		MTK_FUNCTION(5, "O_CLUSTER0_UDI_TDO_5"),
++		MTK_FUNCTION(6, "O_CLUSTER1_UDI_TDO_5"),
++		MTK_FUNCTION(7, "O_DBG_MON_A30")
++	),
++	MTK_PIN(
++		97, "GPIO97",
++		MTK_EINT_FUNCTION(0, 97),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO97"),
++		MTK_FUNCTION(1, "O_CMVREF1"),
++		MTK_FUNCTION(2, "O_CMFLASH0"),
++		MTK_FUNCTION(4, "I0_TSFDC_SDI"),
++		MTK_FUNCTION(5, "I0_CLUSTER0_UDI_TDI_6"),
++		MTK_FUNCTION(6, "I0_CLUSTER1_UDI_TDI_6"),
++		MTK_FUNCTION(7, "O_U4CP_UTXD")
++	),
++	MTK_PIN(
++		98, "GPIO98",
++		MTK_EINT_FUNCTION(0, 98),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO98"),
++		MTK_FUNCTION(2, "O_CMFLASH2"),
++		MTK_FUNCTION(4, "I0_RG_TSFDC_LDO_EN"),
++		MTK_FUNCTION(5, "O_CLUSTER0_UDI_TDO_6"),
++		MTK_FUNCTION(6, "O_CLUSTER1_UDI_TDO_6"),
++		MTK_FUNCTION(7, "I1_U4CP_URXD")
++	),
++	MTK_PIN(
++		99, "GPIO99",
++		MTK_EINT_FUNCTION(0, 99),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO99"),
++		MTK_FUNCTION(1, "I0_MCU_M_PMIC_POC_I"),
++		MTK_FUNCTION(4, "I0_DA_TSFDC_LDO_MODE"),
++		MTK_FUNCTION(5, "I0_CLUSTER0_UDI_TDI_7"),
++		MTK_FUNCTION(6, "I0_CLUSTER1_UDI_TDI_7"),
++		MTK_FUNCTION(7, "O_U4CP_URTS")
++	),
++	MTK_PIN(
++		100, "GPIO100",
++		MTK_EINT_FUNCTION(0, 100),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO100"),
++		MTK_FUNCTION(1, "I0_MCU_B_PMIC_POC_I"),
++		MTK_FUNCTION(4, "I0_RG_TSFDC_LDO_REFSEL1"),
++		MTK_FUNCTION(5, "O_CLUSTER0_UDI_TDO_7"),
++		MTK_FUNCTION(6, "O_CLUSTER1_UDI_TDO_7"),
++		MTK_FUNCTION(7, "I1_U4CP_UCTS")
++	),
++	MTK_PIN(
++		101, "GPIO101",
++		MTK_EINT_FUNCTION(0, 101),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO101"),
++		MTK_FUNCTION(1, "O_CMFLASH2"),
++		MTK_FUNCTION(2, "O_CMVREF1"),
++		MTK_FUNCTION(3, "I1_UCTS0"),
++		MTK_FUNCTION(4, "I0_RG_TSFDC_LDO_REFSEL0"),
++		MTK_FUNCTION(5, "I1_U4CP_JTAG_TCK"),
++		MTK_FUNCTION(6, "I1_PBUD_CTRL_JTAG_TCK_VCORE"),
++		MTK_FUNCTION(7, "O_CLKM0_A")
++	),
++	MTK_PIN(
++		102, "GPIO102",
++		MTK_EINT_FUNCTION(0, 102),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO102"),
++		MTK_FUNCTION(1, "O_CMFLASH3"),
++		MTK_FUNCTION(2, "O_CMVREF0"),
++		MTK_FUNCTION(3, "O_URTS0"),
++		MTK_FUNCTION(4, "O_TSFDC_BG_COMP"),
++		MTK_FUNCTION(5, "B1_U4CP_JTAG_TMS"),
++		MTK_FUNCTION(6, "I1_PBUD_CTRL_JTAG_TMS_VCORE"),
++		MTK_FUNCTION(7, "O_CLKM1_A")
++	),
++	MTK_PIN(
++		103, "GPIO103",
++		MTK_EINT_FUNCTION(0, 103),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO103"),
++		MTK_FUNCTION(1, "O_CMVREF2"),
++		MTK_FUNCTION(2, "O_UTXD0"),
++		MTK_FUNCTION(4, "O_CLKM2_B"),
++		MTK_FUNCTION(5, "I1_U4CP_JTAG_TDI"),
++		MTK_FUNCTION(6, "I1_PBUD_CTRL_JTAG_TDI_VCORE"),
++		MTK_FUNCTION(7, "O_CLKM2_A")
++	),
++	MTK_PIN(
++		104, "GPIO104",
++		MTK_EINT_FUNCTION(0, 104),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO104"),
++		MTK_FUNCTION(1, "O_CMVREF3"),
++		MTK_FUNCTION(2, "I1_URXD0"),
++		MTK_FUNCTION(4, "O_CLKM3_B"),
++		MTK_FUNCTION(5, "O_U4CP_JTAG_TDO"),
++		MTK_FUNCTION(6, "O_PBUD_CTRL_JTAG_TDO_VCORE"),
++		MTK_FUNCTION(7, "O_CLKM3_A")
++	),
++	MTK_PIN(
++		105, "GPIO105",
++		MTK_EINT_FUNCTION(0, 105),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO105"),
++		MTK_FUNCTION(2, "O_CMFLASH3"),
++		MTK_FUNCTION(4, "O_CLKM0_B"),
++		MTK_FUNCTION(5, "I0_U4CP_JTAG_TRSTN"),
++		MTK_FUNCTION(6, "I0_PBUD_CTRL_JTAG_TRSTN_VCORE"),
++		MTK_FUNCTION(7, "O_PMSR_SMAP")
++	),
++	MTK_PIN(
++		106, "GPIO106",
++		MTK_EINT_FUNCTION(0, 106),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO106"),
++		MTK_FUNCTION(1, "B0_SPINOR_CK")
++	),
++	MTK_PIN(
++		107, "GPIO107",
++		MTK_EINT_FUNCTION(0, 107),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO107"),
++		MTK_FUNCTION(1, "B0_SPINOR_IO0")
++	),
++	MTK_PIN(
++		108, "GPIO108",
++		MTK_EINT_FUNCTION(0, 108),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO108"),
++		MTK_FUNCTION(1, "B0_SPINOR_IO1")
++	),
++	MTK_PIN(
++		109, "GPIO109",
++		MTK_EINT_FUNCTION(0, 109),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO109"),
++		MTK_FUNCTION(1, "B0_SPINOR_IO2")
++	),
++	MTK_PIN(
++		110, "GPIO110",
++		MTK_EINT_FUNCTION(0, 110),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO110"),
++		MTK_FUNCTION(1, "B0_SPINOR_IO3")
++	),
++	MTK_PIN(
++		111, "GPIO111",
++		MTK_EINT_FUNCTION(0, 111),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO111"),
++		MTK_FUNCTION(1, "B1_SPINOR_CS")
++	),
++	MTK_PIN(
++		112, "GPIO112",
++		MTK_EINT_FUNCTION(0, 112),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO112"),
++		MTK_FUNCTION(1, "O_SPI1_CLK"),
++		MTK_FUNCTION(5, "I1_HFRP_JTAG1_TCK")
++	),
++	MTK_PIN(
++		113, "GPIO113",
++		MTK_EINT_FUNCTION(0, 113),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO113"),
++		MTK_FUNCTION(1, "B0_SPI1_MI"),
++		MTK_FUNCTION(5, "I1_HFRP_JTAG1_TMS")
++	),
++	MTK_PIN(
++		114, "GPIO114",
++		MTK_EINT_FUNCTION(0, 114),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO114"),
++		MTK_FUNCTION(1, "B0_SPI1_MO"),
++		MTK_FUNCTION(5, "I1_HFRP_JTAG1_TDI")
++	),
++	MTK_PIN(
++		115, "GPIO115",
++		MTK_EINT_FUNCTION(0, 115),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO115"),
++		MTK_FUNCTION(1, "O_SPI1_CSB0"),
++		MTK_FUNCTION(5, "O_HFRP_JTAG1_TDO")
++	),
++	MTK_PIN(
++		116, "GPIO116",
++		MTK_EINT_FUNCTION(0, 116),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO116"),
++		MTK_FUNCTION(1, "O_SPI1_CSB1"),
++		MTK_FUNCTION(5, "I0_HFRP_JTAG1_TRSTN")
++	),
++	MTK_PIN(
++		117, "GPIO117",
++		MTK_EINT_FUNCTION(0, 117),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO117"),
++		MTK_FUNCTION(1, "B1_I2C_SCL1"),
++		MTK_FUNCTION(2, "B1_OSROOT_SCL"),
++		MTK_FUNCTION(4, "O_SPI_CS_S_MON0"),
++		MTK_FUNCTION(5, "I1_USB4_L_PAR_SCL"),
++		MTK_FUNCTION(6, "I1_CKM_SCL"),
++		MTK_FUNCTION(7, "I1_USB4_R_PAR_SCL")
++	),
++	MTK_PIN(
++		118, "GPIO118",
++		MTK_EINT_FUNCTION(0, 118),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO118"),
++		MTK_FUNCTION(1, "B1_I2C_SDA1"),
++		MTK_FUNCTION(2, "B1_OSROOT_SDA"),
++		MTK_FUNCTION(4, "O_SPI_SCL_S_MON0"),
++		MTK_FUNCTION(5, "B1_USB4_L_PAR_SDA"),
++		MTK_FUNCTION(6, "B1_CKM_SDA"),
++		MTK_FUNCTION(7, "B1_USB4_R_PAR_SDA")
++	),
++	MTK_PIN(
++		119, "GPIO119",
++		MTK_EINT_FUNCTION(0, 119),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO119"),
++		MTK_FUNCTION(1, "B1_I2C_SCL2"),
++		MTK_FUNCTION(4, "I1_HDMITX_DBG_I2C_SCL"),
++		MTK_FUNCTION(5, "O_CLUSTER0_MBISTREADEN_TRIGGER"),
++		MTK_FUNCTION(6, "O_CLUSTER1_MBISTREADEN_TRIGGER"),
++		MTK_FUNCTION(7, "O_PMSR_SMAP_MAX")
++	),
++	MTK_PIN(
++		120, "GPIO120",
++		MTK_EINT_FUNCTION(0, 120),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO120"),
++		MTK_FUNCTION(1, "B1_I2C_SDA2+J130_S133"),
++		MTK_FUNCTION(4, "B1_HDMITX_DBG_I2C_SDA"),
++		MTK_FUNCTION(5, "O_CLUSTER0_MBISTWRITEEN_TRIGGER"),
++		MTK_FUNCTION(6, "O_CLUSTER1_MBISTWRITEEN_TRIGGER"),
++		MTK_FUNCTION(7, "O_PMSR_SMAP_MAX_W")
++	),
++	MTK_PIN(
++		121, "GPIO121",
++		MTK_EINT_FUNCTION(0, 121),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO121"),
++		MTK_FUNCTION(1, "B1_I3C_SCL0"),
++		MTK_FUNCTION(2, "B1_I3C_HCI_0_AO_SCL"),
++		MTK_FUNCTION(4, "I1_PCIE5_PAR_SCL"),
++		MTK_FUNCTION(5, "O_CLUSTER0_AD_ILDO_DTEST0"),
++		MTK_FUNCTION(6, "O_CLUSTER1_AD_ILDO_DTEST0"),
++		MTK_FUNCTION(7, "I1_USB4_R_PAR_SCL")
++	),
++	MTK_PIN(
++		122, "GPIO122",
++		MTK_EINT_FUNCTION(0, 122),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO122"),
++		MTK_FUNCTION(1, "B1_I3C_SDA0"),
++		MTK_FUNCTION(2, "B1_I3C_HCI_0_AO_SDA"),
++		MTK_FUNCTION(4, "B1_PCIE5_PAR_SDA"),
++		MTK_FUNCTION(5, "O_CLUSTER0_AD_ILDO_DTEST1"),
++		MTK_FUNCTION(6, "O_CLUSTER1_AD_ILDO_DTEST1"),
++		MTK_FUNCTION(7, "B1_USB4_R_PAR_SDA")
++	),
++	MTK_PIN(
++		123, "GPIO123",
++		MTK_EINT_FUNCTION(0, 123),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO123"),
++		MTK_FUNCTION(1, "B1_I3C_SCL1"),
++		MTK_FUNCTION(2, "B1_I3C_HCI_1_AO_SCL"),
++		MTK_FUNCTION(4, "I1_PCIE4_USB3_PAR_SCL"),
++		MTK_FUNCTION(5, "O_CLUSTER0_AD_ILDO_DTEST2"),
++		MTK_FUNCTION(6, "O_CLUSTER1_AD_ILDO_DTEST2"),
++		MTK_FUNCTION(7, "O_VADSP_UTXD0")
++	),
++	MTK_PIN(
++		124, "GPIO124",
++		MTK_EINT_FUNCTION(0, 124),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO124"),
++		MTK_FUNCTION(1, "B1_I3C_SDA1"),
++		MTK_FUNCTION(2, "B1_I3C_HCI_1_AO_SDA"),
++		MTK_FUNCTION(4, "B1_PCIE4_USB3_PAR_SDA"),
++		MTK_FUNCTION(5, "O_CLUSTER0_AD_ILDO_DTEST3"),
++		MTK_FUNCTION(6, "O_CLUSTER1_AD_ILDO_DTEST3"),
++		MTK_FUNCTION(7, "I1_VADSP_URXD0")
++	),
++	MTK_PIN(
++		125, "GPIO125",
++		MTK_EINT_FUNCTION(0, 125),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO125"),
++		MTK_FUNCTION(1, "O_I2SIN_1_MCK"),
++		MTK_FUNCTION(4, "I0_TSFDC_SCK"),
++		MTK_FUNCTION(6, "O_CLKM2_C")
++	),
++	MTK_PIN(
++		126, "GPIO126",
++		MTK_EINT_FUNCTION(0, 126),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO126"),
++		MTK_FUNCTION(1, "O_SOUNDWIRE1_CK"),
++		MTK_FUNCTION(2, "O_I2SIN_1_BCK"),
++		MTK_FUNCTION(4, "O_CLUSTER0_AD_ILDO_DTEST4"),
++		MTK_FUNCTION(5, "O_CLUSTER1_AD_ILDO_DTEST4"),
++		MTK_FUNCTION(6, "I0_ADSP_JTAG0_TCK"),
++		MTK_FUNCTION(7, "I1_HFRP_JTAG0_TCK")
++	),
++	MTK_PIN(
++		127, "GPIO127",
++		MTK_EINT_FUNCTION(0, 127),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO127"),
++		MTK_FUNCTION(1, "B0_SOUNDWIRE1_D0"),
++		MTK_FUNCTION(2, "O_I2SOUT1_DO"),
++		MTK_FUNCTION(4, "O_CLUSTER0_AD_ILDO_DTEST5"),
++		MTK_FUNCTION(5, "O_CLUSTER1_AD_ILDO_DTEST5"),
++		MTK_FUNCTION(6, "I1_ADSP_JTAG0_TMS"),
++		MTK_FUNCTION(7, "B1_HFRP_JTAG0_TMS")
++	),
++	MTK_PIN(
++		128, "GPIO128",
++		MTK_EINT_FUNCTION(0, 128),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO128"),
++		MTK_FUNCTION(1, "B0_SOUNDWIRE1_D1"),
++		MTK_FUNCTION(2, "I0_I2SIN_1_DI"),
++		MTK_FUNCTION(4, "O_CLUSTER0_AD_ILDO_DTEST6"),
++		MTK_FUNCTION(5, "O_CLUSTER1_AD_ILDO_DTEST6"),
++		MTK_FUNCTION(6, "I1_ADSP_JTAG0_TDI"),
++		MTK_FUNCTION(7, "I1_HFRP_JTAG0_TDI")
++	),
++	MTK_PIN(
++		129, "GPIO129",
++		MTK_EINT_FUNCTION(0, 129),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO129"),
++		MTK_FUNCTION(1, "B0_SOUNDWIRE1_D2"),
++		MTK_FUNCTION(2, "O_I2SIN_1_LRCK"),
++		MTK_FUNCTION(4, "O_CLUSTER0_AD_ILDO_DTEST7"),
++		MTK_FUNCTION(5, "O_CLUSTER1_AD_ILDO_DTEST7"),
++		MTK_FUNCTION(6, "O_ADSP_JTAG0_TDO"),
++		MTK_FUNCTION(7, "O_HFRP_JTAG0_TDO")
++	),
++	MTK_PIN(
++		130, "GPIO130",
++		MTK_EINT_FUNCTION(0, 130),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO130"),
++		MTK_FUNCTION(1, "B0_I2SIN0_BCK"),
++		MTK_FUNCTION(3, "O_DISP_CLKM0"),
++		MTK_FUNCTION(4, "I0_TSFDC_26M"),
++		MTK_FUNCTION(5, "I0_RG_TSFDC_LDO_EN"),
++		MTK_FUNCTION(6, "O_CCU0_URTS"),
++		MTK_FUNCTION(7, "O_DBG_MON_B4")
++	),
++	MTK_PIN(
++		131, "GPIO131",
++		MTK_EINT_FUNCTION(0, 131),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO131"),
++		MTK_FUNCTION(1, "I0_I2SIN0_DI"),
++		MTK_FUNCTION(3, "O_DISP_CLKM1"),
++		MTK_FUNCTION(4, "O_TSFDC_FOUT"),
++		MTK_FUNCTION(5, "I0_DA_TSFDC_LDO_MODE"),
++		MTK_FUNCTION(6, "I1_CCU0_UCTS"),
++		MTK_FUNCTION(7, "O_DBG_MON_B5")
++	),
++	MTK_PIN(
++		132, "GPIO132",
++		MTK_EINT_FUNCTION(0, 132),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO132"),
++		MTK_FUNCTION(1, "O_I2SOUT0_DO"),
++		MTK_FUNCTION(3, "O_DISP_CLKM2"),
++		MTK_FUNCTION(4, "O_TSFDC_SDO"),
++		MTK_FUNCTION(5, "I0_RG_TSFDC_LDO_REFSEL1"),
++		MTK_FUNCTION(6, "O_CCU1_URTS"),
++		MTK_FUNCTION(7, "O_DBG_MON_B6")
++	),
++	MTK_PIN(
++		133, "GPIO133",
++		MTK_EINT_FUNCTION(0, 133),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO133"),
++		MTK_FUNCTION(1, "B0_I2SIN0_LRCK"),
++		MTK_FUNCTION(3, "O_DISP_CLKM3"),
++		MTK_FUNCTION(4, "I0_TSFDC_SCF"),
++		MTK_FUNCTION(5, "I0_RG_TSFDC_LDO_REFSEL0"),
++		MTK_FUNCTION(6, "I1_CCU1_UCTS"),
++		MTK_FUNCTION(7, "O_DBG_MON_B7")
++	),
++	MTK_PIN(
++		134, "GPIO134",
++		MTK_EINT_FUNCTION(0, 134),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO134"),
++		MTK_FUNCTION(1, "B1_SCP_SCL1"),
++		MTK_FUNCTION(2, "B1_VADSP_SCL0"),
++		MTK_FUNCTION(3, "B1_SROOT_SCL"),
++		MTK_FUNCTION(4, "O_SSPM_UTXD_AO_VLP"),
++		MTK_FUNCTION(5, "O_SPI_HID_IRQ_S_MON0"),
++		MTK_FUNCTION(6, "I1_ADSP_JTAG0_TRSTN"),
++		MTK_FUNCTION(7, "O_DBG_MON_B8")
++	),
++	MTK_PIN(
++		135, "GPIO135",
++		MTK_EINT_FUNCTION(0, 135),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO135"),
++		MTK_FUNCTION(1, "B1_SCP_SDA1"),
++		MTK_FUNCTION(2, "B1_VADSP_SDA0"),
++		MTK_FUNCTION(3, "B1_SROOT_SDA"),
++		MTK_FUNCTION(4, "I1_SSPM_URXD_AO_VLP"),
++		MTK_FUNCTION(7, "O_DBG_MON_B9")
++	),
++	MTK_PIN(
++		136, "GPIO136",
++		MTK_EINT_FUNCTION(0, 136),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO136"),
++		MTK_FUNCTION(1, "O_CMVREF2"),
++		MTK_FUNCTION(2, "B1_SCP_SCL3"),
++		MTK_FUNCTION(3, "B1_VADSP_SCL0"),
++		MTK_FUNCTION(4, "B1_SCP_SCL1"),
++		MTK_FUNCTION(5, "I1_MD32_8_RXD"),
++		MTK_FUNCTION(6, "I1_MD32_9_RXD"),
++		MTK_FUNCTION(7, "O_DBG_MON_B10")
++	),
++	MTK_PIN(
++		137, "GPIO137",
++		MTK_EINT_FUNCTION(0, 137),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO137"),
++		MTK_FUNCTION(1, "O_CMVREF3"),
++		MTK_FUNCTION(2, "B1_SCP_SDA3"),
++		MTK_FUNCTION(3, "B1_VADSP_SDA0"),
++		MTK_FUNCTION(4, "B1_SCP_SDA1"),
++		MTK_FUNCTION(5, "O_MD32_8_GPIO0"),
++		MTK_FUNCTION(6, "O_MD32_9_GPIO0"),
++		MTK_FUNCTION(7, "O_DBG_MON_B11")
++	),
++	MTK_PIN(
++		138, "GPIO138",
++		MTK_EINT_FUNCTION(0, 138),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO138"),
++		MTK_FUNCTION(1, "B0_DISP_GPIO_N3"),
++		MTK_FUNCTION(2, "I0_DISP_LSPII"),
++		MTK_FUNCTION(4, "O_CLKM1_B"),
++		MTK_FUNCTION(5, "O_MD32_8_TXD"),
++		MTK_FUNCTION(6, "O_MD32_9_TXD"),
++		MTK_FUNCTION(7, "O_DBG_MON_B12")
++	),
++	MTK_PIN(
++		139, "GPIO139",
++		MTK_EINT_FUNCTION(0, 139),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO139"),
++		MTK_FUNCTION(1, "B0_DISP_GPIO_N4"),
++		MTK_FUNCTION(2, "O_DISP_HSYNC0"),
++		MTK_FUNCTION(3, "O_DISP_HSYNC1"),
++		MTK_FUNCTION(4, "O_CLKM0_A"),
++		MTK_FUNCTION(5, "O_CLKM0_B"),
++		MTK_FUNCTION(6, "O_CLKM0_C"),
++		MTK_FUNCTION(7, "O_DBG_MON_B13")
++	),
++	MTK_PIN(
++		140, "GPIO140",
++		MTK_EINT_FUNCTION(0, 140),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO140"),
++		MTK_FUNCTION(1, "B0_DISP_GPIO_N5"),
++		MTK_FUNCTION(2, "O_DISP_VSYNC0"),
++		MTK_FUNCTION(3, "O_DISP_VSYNC1"),
++		MTK_FUNCTION(4, "O_CLKM1_A"),
++		MTK_FUNCTION(5, "O_CLKM1_B"),
++		MTK_FUNCTION(6, "O_CLKM1_C"),
++		MTK_FUNCTION(7, "O_DBG_MON_A14")
++	),
++	MTK_PIN(
++		141, "GPIO141",
++		MTK_EINT_FUNCTION(0, 141),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO141"),
++		MTK_FUNCTION(1, "B0_DISP_GPIO_N6"),
++		MTK_FUNCTION(2, "O_DISP_HSYNC2"),
++		MTK_FUNCTION(3, "O_DISP_HSYNC3"),
++		MTK_FUNCTION(4, "O_CLKM2_A"),
++		MTK_FUNCTION(5, "O_CLKM2_B"),
++		MTK_FUNCTION(6, "O_CLKM2_C"),
++		MTK_FUNCTION(7, "O_DBG_MON_A15")
++	),
++	MTK_PIN(
++		142, "GPIO142",
++		MTK_EINT_FUNCTION(0, 142),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO142"),
++		MTK_FUNCTION(1, "B0_DISP_GPIO_N7"),
++		MTK_FUNCTION(2, "O_DISP_VSYNC2"),
++		MTK_FUNCTION(3, "O_DISP_VSYNC3"),
++		MTK_FUNCTION(4, "O_CLKM3_A"),
++		MTK_FUNCTION(5, "O_CLKM3_B"),
++		MTK_FUNCTION(6, "O_CLKM3_C"),
++		MTK_FUNCTION(7, "O_DBG_MON_A16")
++	),
++	MTK_PIN(
++		143, "GPIO143",
++		MTK_EINT_FUNCTION(0, 143),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO143"),
++		MTK_FUNCTION(1, "I0_MCU_M_PMIC_POC_I"),
++		MTK_FUNCTION(2, "I0_JTCK_SEL1"),
++		MTK_FUNCTION(3, "O_JTAGAP_JTCK"),
++		MTK_FUNCTION(4, "I0_ADSP_JTAG1_TCK"),
++		MTK_FUNCTION(5, "I0_ADSP_JTAG0_TCK"),
++		MTK_FUNCTION(6, "I0_CLUSTER0_UDI_TCK"),
++		MTK_FUNCTION(7, "I0_CLUSTER1_UDI_TCK")
++	),
++	MTK_PIN(
++		144, "GPIO144",
++		MTK_EINT_FUNCTION(0, 144),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO144"),
++		MTK_FUNCTION(1, "I0_MCU_B_PMIC_POC_I"),
++		MTK_FUNCTION(2, "B1_JTMS_SEL1"),
++		MTK_FUNCTION(3, "O_JTAGAP_JTMS"),
++		MTK_FUNCTION(4, "I1_ADSP_JTAG1_TMS"),
++		MTK_FUNCTION(5, "I1_ADSP_JTAG0_TMS"),
++		MTK_FUNCTION(6, "I0_CLUSTER0_UDI_TMS"),
++		MTK_FUNCTION(7, "I0_CLUSTER1_UDI_TMS")
++	),
++	MTK_PIN(
++		145, "GPIO145",
++		MTK_EINT_FUNCTION(0, 145),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO145"),
++		MTK_FUNCTION(1, "I1_UCTS0"),
++		MTK_FUNCTION(2, "I1_JTDI_SEL1"),
++		MTK_FUNCTION(3, "O_JTAGAP_JTDI"),
++		MTK_FUNCTION(4, "I1_ADSP_JTAG1_TDI"),
++		MTK_FUNCTION(5, "I1_ADSP_JTAG0_TDI"),
++		MTK_FUNCTION(6, "I0_CLUSTER0_UDI_TDI_0"),
++		MTK_FUNCTION(7, "I0_CLUSTER1_UDI_TDI_0")
++	),
++	MTK_PIN(
++		146, "GPIO146",
++		MTK_EINT_FUNCTION(0, 146),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO146"),
++		MTK_FUNCTION(1, "O_URTS0"),
++		MTK_FUNCTION(2, "O_JTDO_SEL1"),
++		MTK_FUNCTION(3, "I0_JTAGAP_JTDO"),
++		MTK_FUNCTION(4, "O_ADSP_JTAG1_TDO"),
++		MTK_FUNCTION(5, "O_ADSP_JTAG0_TDO"),
++		MTK_FUNCTION(6, "O_CLUSTER0_UDI_TDO_0"),
++		MTK_FUNCTION(7, "O_CLUSTER1_UDI_TDO_0")
++	),
++	MTK_PIN(
++		147, "GPIO147",
++		MTK_EINT_FUNCTION(0, 147),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO147"),
++		MTK_FUNCTION(2, "I1_JTRSTn_SEL1"),
++		MTK_FUNCTION(3, "O_JTAGAP_JTRSTn"),
++		MTK_FUNCTION(4, "I1_ADSP_JTAG1_TRSTN"),
++		MTK_FUNCTION(5, "I1_ADSP_JTAG0_TRSTN"),
++		MTK_FUNCTION(6, "I0_CLUSTER0_UDI_NTRST"),
++		MTK_FUNCTION(7, "I0_CLUSTER1_UDI_NTRST")
++	),
++	MTK_PIN(
++		148, "GPIO148",
++		MTK_EINT_FUNCTION(0, 148),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO148"),
++		MTK_FUNCTION(1, "O_SRCLKENA0")
++	),
++	MTK_PIN(
++		149, "GPIO149",
++		MTK_EINT_FUNCTION(0, 149),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO149"),
++		MTK_FUNCTION(1, "O_SRCLKENA1")
++	),
++	MTK_PIN(
++		150, "GPIO150",
++		MTK_EINT_FUNCTION(0, 150),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO150"),
++		MTK_FUNCTION(2, "O_NVJTAG_SEL"),
++		MTK_FUNCTION(4, "I0_TSFDC_SDI"),
++		MTK_FUNCTION(5, "O_TSFDC_BG_COMP"),
++		MTK_FUNCTION(6, "O_CLKM3_C"),
++		MTK_FUNCTION(7, "I0_HFRP_JTAG0_TRSTN")
++	),
++	MTK_PIN(
++		151, "GPIO151",
++		MTK_EINT_FUNCTION(0, 151),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO151"),
++		MTK_FUNCTION(1, "I1_JTRSTn_SEL1"),
++		MTK_FUNCTION(2, "O_JTAGAP_JTRSTn"),
++		MTK_FUNCTION(6, "I0_HFRP_JTAG1_TRSTN"),
++		MTK_FUNCTION(7, "I1_ADSP_JTAG1_TRSTN")
++	),
++	MTK_PIN(
++		152, "GPIO152",
++		MTK_EINT_FUNCTION(0, 152),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO152"),
++		MTK_FUNCTION(1, "B1_JTMS_SEL1"),
++		MTK_FUNCTION(2, "O_JTAGAP_JTMS"),
++		MTK_FUNCTION(6, "I1_HFRP_JTAG1_TMS"),
++		MTK_FUNCTION(7, "I1_ADSP_JTAG1_TMS")
++	),
++	MTK_PIN(
++		153, "GPIO153",
++		MTK_EINT_FUNCTION(0, 153),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO153"),
++		MTK_FUNCTION(1, "O_JTDO_SEL1"),
++		MTK_FUNCTION(2, "I0_JTAGAP_JTDO"),
++		MTK_FUNCTION(6, "O_HFRP_JTAG1_TDO"),
++		MTK_FUNCTION(7, "O_ADSP_JTAG1_TDO")
++	),
++	MTK_PIN(
++		154, "GPIO154",
++		MTK_EINT_FUNCTION(0, 154),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO154"),
++		MTK_FUNCTION(1, "I0_JTCK_SEL1"),
++		MTK_FUNCTION(2, "O_JTAGAP_JTCK"),
++		MTK_FUNCTION(6, "I1_HFRP_JTAG1_TCK"),
++		MTK_FUNCTION(7, "I0_ADSP_JTAG1_TCK")
++	),
++	MTK_PIN(
++		155, "GPIO155",
++		MTK_EINT_FUNCTION(0, 155),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO155"),
++		MTK_FUNCTION(1, "I1_JTDI_SEL1"),
++		MTK_FUNCTION(2, "O_JTAGAP_JTDI"),
++		MTK_FUNCTION(6, "I1_HFRP_JTAG1_TDI"),
++		MTK_FUNCTION(7, "I1_ADSP_JTAG1_TDI")
++	),
++	MTK_PIN(
++		156, "GPIO156",
++		MTK_EINT_FUNCTION(0, 156),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO156"),
++		MTK_FUNCTION(1, "O_TP_UTXD0_VLP"),
++		MTK_FUNCTION(2, "O_UTXD3"),
++		MTK_FUNCTION(3, "O_VADSP_UTXD1"),
++		MTK_FUNCTION(4, "O_SPI_SIO0_S_MON0"),
++		MTK_FUNCTION(5, "O_ADSP_UTXD1"),
++		MTK_FUNCTION(6, "I0_SROOT_TCK"),
++		MTK_FUNCTION(7, "O_OSROOT_UTX")
++	),
++	MTK_PIN(
++		157, "GPIO157",
++		MTK_EINT_FUNCTION(0, 157),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO157"),
++		MTK_FUNCTION(1, "I1_TP_URXD0_VLP"),
++		MTK_FUNCTION(2, "I1_URXD3"),
++		MTK_FUNCTION(3, "I1_VADSP_URXD1"),
++		MTK_FUNCTION(4, "O_SPI_SIO1_S_MON0"),
++		MTK_FUNCTION(5, "I1_ADSP_URXD1"),
++		MTK_FUNCTION(6, "I0_SROOT_TDI"),
++		MTK_FUNCTION(7, "I1_OSROOT_URX")
++	),
++	MTK_PIN(
++		158, "GPIO158",
++		MTK_EINT_FUNCTION(0, 158),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO158"),
++		MTK_FUNCTION(1, "O_TP_URTS0_VLP"),
++		MTK_FUNCTION(2, "O_URTS3"),
++		MTK_FUNCTION(3, "O_VADSP_URTS1"),
++		MTK_FUNCTION(4, "O_SPI_SIO2_S_MON0"),
++		MTK_FUNCTION(5, "O_ADSP_URTX1"),
++		MTK_FUNCTION(6, "O_SROOT_TDO"),
++		MTK_FUNCTION(7, "O_PBUD_CTRL_UTXD_AO_VLP")
++	),
++	MTK_PIN(
++		159, "GPIO159",
++		MTK_EINT_FUNCTION(0, 159),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO159"),
++		MTK_FUNCTION(1, "I1_TP_UCTS0_VLP"),
++		MTK_FUNCTION(2, "I1_UCTS3"),
++		MTK_FUNCTION(3, "I1_VADSP_UCTS1"),
++		MTK_FUNCTION(4, "O_SPI_SIO3_S_MON0"),
++		MTK_FUNCTION(5, "I1_ADSP_UCTS1"),
++		MTK_FUNCTION(6, "I0_SROOT_TMS"),
++		MTK_FUNCTION(7, "I1_PBUD_CTRL_URXD_AO_VLP")
++	),
++	MTK_PIN(
++		160, "GPIO160",
++		MTK_EINT_FUNCTION(0, 160),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO160"),
++		MTK_FUNCTION(1, "O_UTXD1"),
++		MTK_FUNCTION(2, "O_ADSP_UTXD1"),
++		MTK_FUNCTION(3, "O_HFRP_UTXD1"),
++		MTK_FUNCTION(4, "O_CCU1_UTXD"),
++		MTK_FUNCTION(5, "O_PBUD_CTRL_UTXD_AO_VCORE"),
++		MTK_FUNCTION(6, "O_U4CP_UTXD"),
++		MTK_FUNCTION(7, "O_DBG_MON_B14")
++	),
++	MTK_PIN(
++		161, "GPIO161",
++		MTK_EINT_FUNCTION(0, 161),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO161"),
++		MTK_FUNCTION(1, "I1_URXD1"),
++		MTK_FUNCTION(2, "I1_ADSP_URXD1"),
++		MTK_FUNCTION(3, "I1_HFRP_URXD1"),
++		MTK_FUNCTION(4, "I1_CCU1_URXD"),
++		MTK_FUNCTION(5, "I1_PBUD_CTRL_URXD_AO_VCORE"),
++		MTK_FUNCTION(6, "I1_U4CP_URXD"),
++		MTK_FUNCTION(7, "O_DBG_MON_B15")
++	),
++	MTK_PIN(
++		162, "GPIO162",
++		MTK_EINT_FUNCTION(0, 162),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO162"),
++		MTK_FUNCTION(1, "O_URTS1"),
++		MTK_FUNCTION(2, "O_ADSP_URTX1"),
++		MTK_FUNCTION(3, "O_HFRP_URTS1"),
++		MTK_FUNCTION(4, "O_CCU0_UTXD"),
++		MTK_FUNCTION(5, "O_PBUD_CTRL_UTXD_AO_VCORE"),
++		MTK_FUNCTION(6, "O_U4CP_URTS"),
++		MTK_FUNCTION(7, "O_DBG_MON_B16")
++	),
++	MTK_PIN(
++		163, "GPIO163",
++		MTK_EINT_FUNCTION(0, 163),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO163"),
++		MTK_FUNCTION(1, "I1_UCTS1"),
++		MTK_FUNCTION(2, "I1_ADSP_UCTS1"),
++		MTK_FUNCTION(3, "I1_HFRP_UCTS1"),
++		MTK_FUNCTION(4, "I1_CCU0_URXD"),
++		MTK_FUNCTION(5, "I1_PBUD_CTRL_URXD_AO_VCORE"),
++		MTK_FUNCTION(6, "I1_U4CP_UCTS"),
++		MTK_FUNCTION(7, "O_DBG_MON_B17")
++	),
++	MTK_PIN(
++		164, "GPIO164",
++		MTK_EINT_FUNCTION(0, 164),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO164"),
++		MTK_FUNCTION(1, "O_HDMITX_DC_CTRL"),
++		MTK_FUNCTION(6, "I0_SROOT_NTRST"),
++		MTK_FUNCTION(7, "O_DBG_MON_B18")
++	),
++	MTK_PIN(
++		165, "GPIO165",
++		MTK_EINT_FUNCTION(0, 165),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO165"),
++		MTK_FUNCTION(1, "B1_DISP_SCL0"),
++		MTK_FUNCTION(4, "I1_EDP0_SCL"),
++		MTK_FUNCTION(5, "O_CCU0_URTS"),
++		MTK_FUNCTION(6, "O_CCU1_URTS"),
++		MTK_FUNCTION(7, "I1_MD32_6_RXD")
++	),
++	MTK_PIN(
++		166, "GPIO166",
++		MTK_EINT_FUNCTION(0, 166),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO166"),
++		MTK_FUNCTION(1, "B1_DISP_SDA0"),
++		MTK_FUNCTION(4, "B1_EDP0_SDA"),
++		MTK_FUNCTION(5, "I1_CCU0_UCTS"),
++		MTK_FUNCTION(6, "I1_CCU1_UCTS"),
++		MTK_FUNCTION(7, "O_MD32_6_GPIO0")
++	),
++	MTK_PIN(
++		167, "GPIO167",
++		MTK_EINT_FUNCTION(0, 167),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO167"),
++		MTK_FUNCTION(1, "B0_DISP_GPIO_N0"),
++		MTK_FUNCTION(5, "O_CLUSTER0_AD_ILDO_DTEST0"),
++		MTK_FUNCTION(6, "O_CLUSTER1_AD_ILDO_DTEST0"),
++		MTK_FUNCTION(7, "O_DBG_MON_B19")
++	),
++	MTK_PIN(
++		168, "GPIO168",
++		MTK_EINT_FUNCTION(0, 168),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO168"),
++		MTK_FUNCTION(1, "I0_DPAUX_HPD_IN_0"),
++		MTK_FUNCTION(5, "O_CLUSTER0_AD_ILDO_DTEST1"),
++		MTK_FUNCTION(6, "O_CLUSTER1_AD_ILDO_DTEST1"),
++		MTK_FUNCTION(7, "O_DBG_MON_B20")
++	),
++	MTK_PIN(
++		169, "GPIO169",
++		MTK_EINT_FUNCTION(0, 169),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO169"),
++		MTK_FUNCTION(1, "I0_DPAUX_HPD_IN_1"),
++		MTK_FUNCTION(5, "O_CLUSTER0_AD_ILDO_DTEST3"),
++		MTK_FUNCTION(6, "O_CLUSTER1_AD_ILDO_DTEST3"),
++		MTK_FUNCTION(7, "O_DBG_MON_B21")
++	),
++	MTK_PIN(
++		170, "GPIO170",
++		MTK_EINT_FUNCTION(0, 170),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO170"),
++		MTK_FUNCTION(1, "O_USB4_R_TCPC_RESET"),
++		MTK_FUNCTION(5, "O_CLUSTER0_AD_ILDO_DTEST2"),
++		MTK_FUNCTION(6, "O_CLUSTER1_AD_ILDO_DTEST2"),
++		MTK_FUNCTION(7, "O_DBG_MON_A17")
++	),
++	MTK_PIN(
++		171, "GPIO171",
++		MTK_EINT_FUNCTION(0, 171),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO171"),
++		MTK_FUNCTION(1, "O_PCIE_PERSTN"),
++		MTK_FUNCTION(4, "O_MD32_14_GPIO0"),
++		MTK_FUNCTION(7, "O_DBG_MON_B22")
++	),
++	MTK_PIN(
++		172, "GPIO172",
++		MTK_EINT_FUNCTION(0, 172),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO172"),
++		MTK_FUNCTION(1, "B1_PCIE_CLKREQN_0P"),
++		MTK_FUNCTION(2, "I1_PCIE_PRSNT_0P"),
++		MTK_FUNCTION(5, "O_HFRP_UTXD1"),
++		MTK_FUNCTION(6, "O_CCU0_UTXD"),
++		MTK_FUNCTION(7, "O_DBG_MON_B23")
++	),
++	MTK_PIN(
++		173, "GPIO173",
++		MTK_EINT_FUNCTION(0, 173),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO173"),
++		MTK_FUNCTION(1, "B1_PCIE_CLKREQN_1P"),
++		MTK_FUNCTION(2, "I1_PCIE_PRSNT_1P"),
++		MTK_FUNCTION(5, "I1_HFRP_URXD1"),
++		MTK_FUNCTION(6, "I1_CCU0_URXD"),
++		MTK_FUNCTION(7, "O_DBG_MON_B24")
++	),
++	MTK_PIN(
++		174, "GPIO174",
++		MTK_EINT_FUNCTION(0, 174),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO174"),
++		MTK_FUNCTION(1, "B1_PCIE_CLKREQN_2P"),
++		MTK_FUNCTION(2, "I1_PCIE_PRSNT_2P"),
++		MTK_FUNCTION(4, "O_MD32PCM_UTXD_AO_VLP"),
++		MTK_FUNCTION(5, "O_HFRP_URTS1"),
++		MTK_FUNCTION(6, "O_CCU1_UTXD"),
++		MTK_FUNCTION(7, "O_DBG_MON_B25")
++	),
++	MTK_PIN(
++		175, "GPIO175",
++		MTK_EINT_FUNCTION(0, 175),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO175"),
++		MTK_FUNCTION(1, "B1_PCIE_CLKREQN_3P"),
++		MTK_FUNCTION(2, "I1_PCIE_PRSNT_3P"),
++		MTK_FUNCTION(4, "I1_MD32PCM_URXD_AO_VLP"),
++		MTK_FUNCTION(5, "I1_HFRP_UCTS1"),
++		MTK_FUNCTION(6, "I1_CCU1_URXD"),
++		MTK_FUNCTION(7, "O_DBG_MON_B26")
++	),
++	MTK_PIN(
++		176, "GPIO176",
++		MTK_EINT_FUNCTION(0, 176),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO176"),
++		MTK_FUNCTION(1, "B1_PCIE_CLKREQN_4P"),
++		MTK_FUNCTION(2, "I1_PCIE_PRSNT_4P"),
++		MTK_FUNCTION(4, "O_MD32_14_TXD"),
++		MTK_FUNCTION(7, "O_DBG_MON_B27")
++	),
++	MTK_PIN(
++		177, "GPIO177",
++		MTK_EINT_FUNCTION(0, 177),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO177"),
++		MTK_FUNCTION(1, "B1_PCIE_CLKREQN_5P"),
++		MTK_FUNCTION(2, "I1_PCIE_PRSNT_5P"),
++		MTK_FUNCTION(4, "I1_MD32_14_RXD"),
++		MTK_FUNCTION(7, "O_DBG_MON_B28")
++	),
++	MTK_PIN(
++		178, "GPIO178",
++		MTK_EINT_FUNCTION(0, 178),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO178"),
++		MTK_FUNCTION(1, "B1_PCIE_CLKREQN_6P"),
++		MTK_FUNCTION(2, "I1_PCIE_PRSNT_6P"),
++		MTK_FUNCTION(4, "O_MD32_15_TXD"),
++		MTK_FUNCTION(7, "O_DBG_MON_B29")
++	),
++	MTK_PIN(
++		179, "GPIO179",
++		MTK_EINT_FUNCTION(0, 179),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO179"),
++		MTK_FUNCTION(1, "B1_PCIE_CLKREQN_7P"),
++		MTK_FUNCTION(2, "I1_PCIE_PRSNT_7P"),
++		MTK_FUNCTION(4, "I1_MD32_15_RXD"),
++		MTK_FUNCTION(7, "O_DBG_MON_B30")
++	),
++	MTK_PIN(
++		180, "GPIO180",
++		MTK_EINT_FUNCTION(0, 180),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO180"),
++		MTK_FUNCTION(1, "I1_PCIE_WAKEN"),
++		MTK_FUNCTION(4, "O_MD32_15_GPIO0"),
++		MTK_FUNCTION(7, "O_DBG_MON_B31")
++	),
++	MTK_PIN(
++		181, "GPIO181",
++		MTK_EINT_FUNCTION(0, 181),
++		DRV_GRP4,
++		MTK_FUNCTION(0, "B_GPIO181"),
++		MTK_FUNCTION(1, "O_GPU_PWRGOOD")
++	),
++	/*
++	 * Virtual GPIOs: EINT-only lines that have no pad.  Firmware refers to
++	 * them by EINT number, e.g. the xHCI wake events (EINT 181-186) are
++	 * described as ACPI GpioInt resources on this controller.
++	 */
++	MTK_PIN(
++		182, "GPIO182",
++		MTK_EINT_FUNCTION(0, 182),
++		DRV_GRP4,
++		MTK_FUNCTION(0, NULL)
++	),
++	MTK_PIN(
++		183, "GPIO183",
++		MTK_EINT_FUNCTION(0, 183),
++		DRV_GRP4,
++		MTK_FUNCTION(0, NULL)
++	),
++	MTK_PIN(
++		184, "GPIO184",
++		MTK_EINT_FUNCTION(0, 184),
++		DRV_GRP4,
++		MTK_FUNCTION(0, NULL)
++	),
++	MTK_PIN(
++		185, "GPIO185",
++		MTK_EINT_FUNCTION(0, 185),
++		DRV_GRP4,
++		MTK_FUNCTION(0, NULL)
++	),
++	MTK_PIN(
++		186, "GPIO186",
++		MTK_EINT_FUNCTION(0, 186),
++		DRV_GRP4,
++		MTK_FUNCTION(0, NULL)
++	),
++	MTK_PIN(
++		187, "GPIO187",
++		MTK_EINT_FUNCTION(0, 187),
++		DRV_GRP4,
++		MTK_FUNCTION(0, NULL)
++	),
++	MTK_PIN(
++		188, "GPIO188",
++		MTK_EINT_FUNCTION(0, 188),
++		DRV_GRP4,
++		MTK_FUNCTION(0, NULL)
++	),
++	MTK_PIN(
++		189, "GPIO189",
++		MTK_EINT_FUNCTION(0, 189),
++		DRV_GRP4,
++		MTK_FUNCTION(0, NULL)
++	),
++	MTK_PIN(
++		190, "GPIO190",
++		MTK_EINT_FUNCTION(0, 190),
++		DRV_GRP4,
++		MTK_FUNCTION(0, NULL)
++	),
++	MTK_PIN(
++		191, "GPIO191",
++		MTK_EINT_FUNCTION(0, 191),
++		DRV_GRP4,
++		MTK_FUNCTION(0, NULL)
++	),
++	MTK_PIN(
++		192, "GPIO192",
++		MTK_EINT_FUNCTION(0, 192),
++		DRV_GRP4,
++		MTK_FUNCTION(0, NULL)
++	),
++	MTK_PIN(
++		193, "GPIO193",
++		MTK_EINT_FUNCTION(0, 193),
++		DRV_GRP4,
++		MTK_FUNCTION(0, NULL)
++	),
++	MTK_PIN(
++		194, "GPIO194",
++		MTK_EINT_FUNCTION(0, 194),
++		DRV_GRP4,
++		MTK_FUNCTION(0, NULL)
++	),
++	MTK_PIN(
++		195, "GPIO195",
++		MTK_EINT_FUNCTION(0, 195),
++		DRV_GRP4,
++		MTK_FUNCTION(0, NULL)
++	),
++	MTK_PIN(
++		196, "GPIO196",
++		MTK_EINT_FUNCTION(0, 196),
++		DRV_GRP4,
++		MTK_FUNCTION(0, NULL)
++	),
++	MTK_PIN(
++		197, "GPIO197",
++		MTK_EINT_FUNCTION(0, 197),
++		DRV_GRP4,
++		MTK_FUNCTION(0, NULL)
++	),
++	MTK_PIN(
++		198, "GPIO198",
++		MTK_EINT_FUNCTION(0, 198),
++		DRV_GRP4,
++		MTK_FUNCTION(0, NULL)
++	),
++	MTK_PIN(
++		199, "GPIO199",
++		MTK_EINT_FUNCTION(0, 199),
++		DRV_GRP4,
++		MTK_FUNCTION(0, NULL)
++	),
++	MTK_PIN(
++		200, "GPIO200",
++		MTK_EINT_FUNCTION(0, 200),
++		DRV_GRP4,
++		MTK_FUNCTION(0, NULL)
++	),
++	MTK_PIN(
++		201, "GPIO201",
++		MTK_EINT_FUNCTION(0, 201),
++		DRV_GRP4,
++		MTK_FUNCTION(0, NULL)
++	),
++	MTK_PIN(
++		202, "GPIO202",
++		MTK_EINT_FUNCTION(0, 202),
++		DRV_GRP4,
++		MTK_FUNCTION(0, NULL)
++	),
++	MTK_PIN(
++		203, "GPIO203",
++		MTK_EINT_FUNCTION(0, 203),
++		DRV_GRP4,
++		MTK_FUNCTION(0, NULL)
++	),
++	MTK_PIN(
++		204, "GPIO204",
++		MTK_EINT_FUNCTION(0, 204),
++		DRV_GRP4,
++		MTK_FUNCTION(0, NULL)
++	),
++	MTK_PIN(
++		205, "GPIO205",
++		MTK_EINT_FUNCTION(0, 205),
++		DRV_GRP4,
++		MTK_FUNCTION(0, NULL)
++	),
++	MTK_PIN(
++		206, "GPIO206",
++		MTK_EINT_FUNCTION(0, 206),
++		DRV_GRP4,
++		MTK_FUNCTION(0, NULL)
++	),
++	MTK_PIN(
++		207, "GPIO207",
++		MTK_EINT_FUNCTION(0, 207),
++		DRV_GRP4,
++		MTK_FUNCTION(0, NULL)
++	),
++	MTK_PIN(
++		208, "GPIO208",
++		MTK_EINT_FUNCTION(0, 208),
++		DRV_GRP4,
++		MTK_FUNCTION(0, NULL)
++	),
++};
++
++static struct mtk_eint_pin eint_pins_mt8901[] = {
++	MTK_EINT_PIN(0, 0, 16, 0),
++	MTK_EINT_PIN(1, 0, 17, 0),
++	MTK_EINT_PIN(2, 0, 18, 0),
++	MTK_EINT_PIN(3, 0, 19, 0),
++	MTK_EINT_PIN(4, 0, 20, 0),
++	MTK_EINT_PIN(5, 0, 21, 0),
++	MTK_EINT_PIN(6, 0, 22, 0),
++	MTK_EINT_PIN(7, 0, 23, 0),
++	MTK_EINT_PIN(8, 0, 24, 0),
++	MTK_EINT_PIN(9, 0, 25, 0),
++	MTK_EINT_PIN(10, 0, 26, 0),
++	MTK_EINT_PIN(11, 0, 27, 0),
++	MTK_EINT_PIN(12, INVALID_BASE, 0, 0),
++	MTK_EINT_PIN(13, INVALID_BASE, 0, 0),
++	MTK_EINT_PIN(14, 0, 28, 0),
++	MTK_EINT_PIN(15, 0, 29, 0),
++	MTK_EINT_PIN(16, 0, 30, 0),
++	MTK_EINT_PIN(17, INVALID_BASE, 0, 0),
++	MTK_EINT_PIN(18, INVALID_BASE, 0, 0),
++	MTK_EINT_PIN(19, 0, 31, 0),
++	MTK_EINT_PIN(20, 0, 0, 1),
++	MTK_EINT_PIN(21, 0, 1, 1),
++	MTK_EINT_PIN(22, INVALID_BASE, 0, 0),
++	MTK_EINT_PIN(23, 0, 2, 1),
++	MTK_EINT_PIN(24, 0, 3, 1),
++	MTK_EINT_PIN(25, 0, 4, 1),
++	MTK_EINT_PIN(26, 0, 5, 1),
++	MTK_EINT_PIN(27, 0, 6, 1),
++	MTK_EINT_PIN(28, 0, 7, 1),
++	MTK_EINT_PIN(29, 0, 8, 1),
++	MTK_EINT_PIN(30, 0, 9, 1),
++	MTK_EINT_PIN(31, 0, 10, 1),
++	MTK_EINT_PIN(32, 1, 0, 1),
++	MTK_EINT_PIN(33, 0, 32, 0),
++	MTK_EINT_PIN(34, 0, 33, 0),
++	MTK_EINT_PIN(35, 0, 34, 0),
++	MTK_EINT_PIN(36, 1, 1, 1),
++	MTK_EINT_PIN(37, 0, 11, 1),
++	MTK_EINT_PIN(38, 0, 12, 1),
++	MTK_EINT_PIN(39, 0, 35, 0),
++	MTK_EINT_PIN(40, 0, 36, 0),
++	MTK_EINT_PIN(41, 0, 37, 0),
++	MTK_EINT_PIN(42, 0, 13, 1),
++	MTK_EINT_PIN(43, 0, 14, 1),
++	MTK_EINT_PIN(44, 0, 38, 0),
++	MTK_EINT_PIN(45, 0, 39, 0),
++	MTK_EINT_PIN(46, 0, 40, 0),
++	MTK_EINT_PIN(47, 0, 15, 1),
++	MTK_EINT_PIN(48, 0, 41, 0),
++	MTK_EINT_PIN(49, 0, 42, 0),
++	MTK_EINT_PIN(50, 0, 43, 0),
++	MTK_EINT_PIN(51, 0, 44, 0),
++	MTK_EINT_PIN(52, 0, 45, 0),
++	MTK_EINT_PIN(53, 0, 46, 0),
++	MTK_EINT_PIN(54, 2, 13, 0),
++	MTK_EINT_PIN(55, 2, 14, 0),
++	MTK_EINT_PIN(56, INVALID_BASE, 0, 0),
++	MTK_EINT_PIN(57, INVALID_BASE, 0, 0),
++	MTK_EINT_PIN(58, INVALID_BASE, 0, 0),
++	MTK_EINT_PIN(59, INVALID_BASE, 0, 0),
++	MTK_EINT_PIN(60, 1, 3, 0),
++	MTK_EINT_PIN(61, 1, 4, 0),
++	MTK_EINT_PIN(62, 1, 5, 0),
++	MTK_EINT_PIN(63, 1, 6, 0),
++	MTK_EINT_PIN(64, 1, 7, 0),
++	MTK_EINT_PIN(65, 1, 8, 0),
++	MTK_EINT_PIN(66, 2, 15, 0),
++	MTK_EINT_PIN(67, 2, 16, 0),
++	MTK_EINT_PIN(68, 1, 2, 1),
++	MTK_EINT_PIN(69, INVALID_BASE, 0, 0),
++	MTK_EINT_PIN(70, 2, 17, 0),
++	MTK_EINT_PIN(71, 2, 18, 0),
++	MTK_EINT_PIN(72, 2, 19, 0),
++	MTK_EINT_PIN(73, 2, 20, 0),
++	MTK_EINT_PIN(74, 2, 21, 0),
++	MTK_EINT_PIN(75, 2, 22, 0),
++	MTK_EINT_PIN(76, 2, 23, 0),
++	MTK_EINT_PIN(77, 2, 24, 0),
++	MTK_EINT_PIN(78, 2, 25, 0),
++	MTK_EINT_PIN(79, 2, 26, 0),
++	MTK_EINT_PIN(80, 2, 27, 0),
++	MTK_EINT_PIN(81, 2, 28, 0),
++	MTK_EINT_PIN(82, 2, 29, 1),
++	MTK_EINT_PIN(83, 2, 30, 1),
++	MTK_EINT_PIN(84, 2, 31, 1),
++	MTK_EINT_PIN(85, 2, 32, 1),
++	MTK_EINT_PIN(86, 2, 33, 0),
++	MTK_EINT_PIN(87, 2, 34, 0),
++	MTK_EINT_PIN(88, 2, 35, 0),
++	MTK_EINT_PIN(89, 2, 36, 0),
++	MTK_EINT_PIN(90, 2, 37, 0),
++	MTK_EINT_PIN(91, 2, 38, 0),
++	MTK_EINT_PIN(92, 2, 39, 0),
++	MTK_EINT_PIN(93, 2, 40, 0),
++	MTK_EINT_PIN(94, 2, 0, 1),
++	MTK_EINT_PIN(95, 2, 1, 1),
++	MTK_EINT_PIN(96, 2, 2, 1),
++	MTK_EINT_PIN(97, 2, 3, 1),
++	MTK_EINT_PIN(98, 2, 41, 0),
++	MTK_EINT_PIN(99, 2, 4, 1),
++	MTK_EINT_PIN(100, 2, 5, 1),
++	MTK_EINT_PIN(101, 2, 6, 1),
++	MTK_EINT_PIN(102, 2, 7, 1),
++	MTK_EINT_PIN(103, 2, 8, 1),
++	MTK_EINT_PIN(104, 2, 9, 1),
++	MTK_EINT_PIN(105, 2, 10, 1),
++	MTK_EINT_PIN(106, 0, 47, 0),
++	MTK_EINT_PIN(107, 0, 48, 0),
++	MTK_EINT_PIN(108, 0, 49, 0),
++	MTK_EINT_PIN(109, 0, 50, 0),
++	MTK_EINT_PIN(110, 0, 51, 0),
++	MTK_EINT_PIN(111, 0, 52, 0),
++	MTK_EINT_PIN(112, 2, 42, 0),
++	MTK_EINT_PIN(113, 2, 43, 0),
++	MTK_EINT_PIN(114, 2, 44, 0),
++	MTK_EINT_PIN(115, 2, 45, 0),
++	MTK_EINT_PIN(116, 2, 46, 0),
++	MTK_EINT_PIN(117, 2, 47, 0),
++	MTK_EINT_PIN(118, 2, 48, 0),
++	MTK_EINT_PIN(119, 2, 49, 0),
++	MTK_EINT_PIN(120, 2, 50, 0),
++	MTK_EINT_PIN(121, 2, 51, 0),
++	MTK_EINT_PIN(122, 2, 52, 0),
++	MTK_EINT_PIN(123, 2, 53, 0),
++	MTK_EINT_PIN(124, 2, 54, 0),
++	MTK_EINT_PIN(125, 2, 55, 0),
++	MTK_EINT_PIN(126, 2, 56, 0),
++	MTK_EINT_PIN(127, 2, 57, 0),
++	MTK_EINT_PIN(128, 2, 58, 0),
++	MTK_EINT_PIN(129, 2, 59, 0),
++	MTK_EINT_PIN(130, 2, 60, 0),
++	MTK_EINT_PIN(131, 2, 61, 0),
++	MTK_EINT_PIN(132, 2, 62, 0),
++	MTK_EINT_PIN(133, 2, 63, 0),
++	MTK_EINT_PIN(134, 2, 64, 0),
++	MTK_EINT_PIN(135, 2, 65, 0),
++	MTK_EINT_PIN(136, 2, 66, 0),
++	MTK_EINT_PIN(137, 2, 67, 0),
++	MTK_EINT_PIN(138, 2, 11, 1),
++	MTK_EINT_PIN(139, 2, 12, 1),
++	MTK_EINT_PIN(140, 2, 68, 0),
++	MTK_EINT_PIN(141, 2, 69, 0),
++	MTK_EINT_PIN(142, 2, 70, 0),
++	MTK_EINT_PIN(143, 2, 71, 0),
++	MTK_EINT_PIN(144, 2, 72, 0),
++	MTK_EINT_PIN(145, 2, 73, 0),
++	MTK_EINT_PIN(146, 2, 74, 0),
++	MTK_EINT_PIN(147, 2, 75, 0),
++	MTK_EINT_PIN(148, INVALID_BASE, 0, 0),
++	MTK_EINT_PIN(149, INVALID_BASE, 0, 0),
++	MTK_EINT_PIN(150, 2, 76, 0),
++	MTK_EINT_PIN(151, 2, 77, 0),
++	MTK_EINT_PIN(152, 2, 78, 0),
++	MTK_EINT_PIN(153, 2, 79, 0),
++	MTK_EINT_PIN(154, 2, 80, 0),
++	MTK_EINT_PIN(155, 2, 81, 0),
++	MTK_EINT_PIN(156, 2, 82, 0),
++	MTK_EINT_PIN(157, 2, 83, 0),
++	MTK_EINT_PIN(158, 2, 84, 0),
++	MTK_EINT_PIN(159, 2, 85, 0),
++	MTK_EINT_PIN(160, 2, 86, 0),
++	MTK_EINT_PIN(161, 2, 87, 0),
++	MTK_EINT_PIN(162, 2, 88, 0),
++	MTK_EINT_PIN(163, 2, 89, 0),
++	MTK_EINT_PIN(164, 2, 90, 0),
++	MTK_EINT_PIN(165, 2, 91, 0),
++	MTK_EINT_PIN(166, 2, 92, 0),
++	MTK_EINT_PIN(167, 2, 93, 0),
++	MTK_EINT_PIN(168, 2, 94, 0),
++	MTK_EINT_PIN(169, 2, 95, 0),
++	MTK_EINT_PIN(170, 2, 96, 0),
++	MTK_EINT_PIN(171, 2, 97, 0),
++	MTK_EINT_PIN(172, 2, 98, 0),
++	MTK_EINT_PIN(173, 2, 99, 0),
++	MTK_EINT_PIN(174, 2, 100, 0),
++	MTK_EINT_PIN(175, 2, 101, 0),
++	MTK_EINT_PIN(176, 2, 102, 0),
++	MTK_EINT_PIN(177, 2, 103, 0),
++	MTK_EINT_PIN(178, 2, 104, 0),
++	MTK_EINT_PIN(179, 2, 105, 0),
++	MTK_EINT_PIN(180, 2, 106, 0),
++	MTK_EINT_PIN(181, 3, 0, 0),
++	MTK_EINT_PIN(182, 3, 1, 0),
++	MTK_EINT_PIN(183, 3, 2, 0),
++	MTK_EINT_PIN(184, 3, 3, 0),
++	MTK_EINT_PIN(185, 3, 4, 0),
++	MTK_EINT_PIN(186, 3, 5, 0),
++	MTK_EINT_PIN(187, 3, 6, 0),
++	MTK_EINT_PIN(188, 3, 7, 0),
++	MTK_EINT_PIN(189, 3, 8, 0),
++	MTK_EINT_PIN(190, 3, 9, 0),
++	MTK_EINT_PIN(191, 3, 10, 0),
++	MTK_EINT_PIN(192, 3, 11, 0),
++	MTK_EINT_PIN(193, 3, 12, 0),
++	MTK_EINT_PIN(194, 3, 13, 0),
++	MTK_EINT_PIN(195, 3, 14, 0),
++	MTK_EINT_PIN(196, 3, 15, 0),
++	MTK_EINT_PIN(197, 3, 16, 0),
++	MTK_EINT_PIN(198, 3, 17, 0),
++	MTK_EINT_PIN(199, 3, 18, 0),
++	MTK_EINT_PIN(200, 3, 19, 0),
++	MTK_EINT_PIN(201, 3, 20, 0),
++	MTK_EINT_PIN(202, 3, 21, 0),
++	MTK_EINT_PIN(203, 3, 22, 0),
++	MTK_EINT_PIN(204, 3, 23, 0),
++	MTK_EINT_PIN(205, 3, 24, 0),
++	MTK_EINT_PIN(206, 3, 25, 0),
++	MTK_EINT_PIN(207, 3, 26, 0),
++	MTK_EINT_PIN(208, 3, 27, 0),
++};
++
++#endif /* __PINCTRL__MTK_MT8901_H */
+diff --git a/drivers/pinctrl/mediatek/pinctrl-paris.c b/drivers/pinctrl/mediatek/pinctrl-paris.c
+index 09098b68f..9d8cbaaa6 100644
+--- a/drivers/pinctrl/mediatek/pinctrl-paris.c
++++ b/drivers/pinctrl/mediatek/pinctrl-paris.c
+@@ -3,7 +3,7 @@
+  * MediaTek Pinctrl Paris Driver, which implement the vendor per-pin
+  * bindings for MediaTek SoC.
+  *
+- * Copyright (C) 2018 MediaTek Inc.
++ * Copyright (C) 2018-2025 MediaTek Inc.
+  * Author: Sean Wang <sean.wang@mediatek.com>
+  *	   Zhiyong Tao <zhiyong.tao@mediatek.com>
+  *	   Hongzhou.Yang <hongzhou.yang@mediatek.com>
+@@ -107,6 +107,10 @@ static int mtk_pinmux_gpio_request_enable(struct pinctrl_dev *pctldev,
+ 	struct mtk_pinctrl *hw = pinctrl_dev_get_drvdata(pctldev);
+ 	const struct mtk_pin_desc *desc;
+ 
++	/* Virtual GPIOs have no pad to mux. */
++	if (mtk_is_virt_gpio(hw, pin))
++		return 0;
++
+ 	desc = (const struct mtk_pin_desc *)&hw->soc->pins[pin];
+ 
+ 	return mtk_hw_set_value(hw, desc, PINCTRL_PIN_REG_MODE,
+@@ -120,6 +124,10 @@ static int mtk_pinmux_gpio_set_direction(struct pinctrl_dev *pctldev,
+ 	struct mtk_pinctrl *hw = pinctrl_dev_get_drvdata(pctldev);
+ 	const struct mtk_pin_desc *desc;
+ 
++	/* Virtual GPIOs are only used for interrupts, so they are always inputs. */
++	if (mtk_is_virt_gpio(hw, pin))
++		return input ? 0 : -EINVAL;
++
+ 	desc = (const struct mtk_pin_desc *)&hw->soc->pins[pin];
+ 
+ 	/* hardware would take 0 as input direction */
+@@ -139,10 +147,12 @@ static int mtk_pinconf_get(struct pinctrl_dev *pctldev,
+ 
+ 	desc = (const struct mtk_pin_desc *)&hw->soc->pins[pin];
+ 
++	mutex_lock(&hw->pinconf_lock);
+ 	switch (param) {
+ 	case PIN_CONFIG_BIAS_DISABLE:
+ 	case PIN_CONFIG_BIAS_PULL_UP:
+ 	case PIN_CONFIG_BIAS_PULL_DOWN:
++	case PIN_CONFIG_BIAS_BUS_HOLD:
+ 		if (!hw->soc->bias_get_combo)
+ 			break;
+ 		err = hw->soc->bias_get_combo(hw, desc, &pullup, &ret);
+@@ -154,10 +164,13 @@ static int mtk_pinconf_get(struct pinctrl_dev *pctldev,
+ 			if (ret != MTK_DISABLE)
+ 				err = -EINVAL;
+ 		} else if (param == PIN_CONFIG_BIAS_PULL_UP) {
+-			if (!pullup || ret == MTK_DISABLE)
++			if (pullup != 1 || ret == MTK_DISABLE)
+ 				err = -EINVAL;
+ 		} else if (param == PIN_CONFIG_BIAS_PULL_DOWN) {
+-			if (pullup || ret == MTK_DISABLE)
++			if (pullup != 0 || ret == MTK_DISABLE)
++				err = -EINVAL;
++		} else if (param == PIN_CONFIG_BIAS_BUS_HOLD) {
++			if (pullup != MTK_BUS_HOLD || ret == MTK_DISABLE)
+ 				err = -EINVAL;
+ 		}
+ 		break;
+@@ -248,6 +261,7 @@ static int mtk_pinconf_get(struct pinctrl_dev *pctldev,
+ 		err = hw->soc->adv_drive_get(hw, desc, &ret);
+ 		break;
+ 	}
++	mutex_unlock(&hw->pinconf_lock);
+ 
+ 	if (!err)
+ 		*config = pinconf_to_config_packed(param, ret);
+@@ -268,6 +282,7 @@ static int mtk_pinconf_set(struct pinctrl_dev *pctldev, unsigned int pin,
+ 
+ 	desc = (const struct mtk_pin_desc *)&hw->soc->pins[pin];
+ 
++	mutex_lock(&hw->pinconf_lock);
+ 	switch ((u32)param) {
+ 	case PIN_CONFIG_BIAS_DISABLE:
+ 		if (!hw->soc->bias_set_combo)
+@@ -284,6 +299,13 @@ static int mtk_pinconf_set(struct pinctrl_dev *pctldev, unsigned int pin,
+ 			break;
+ 		err = hw->soc->bias_set_combo(hw, desc, 0, arg);
+ 		break;
++	case PIN_CONFIG_BIAS_BUS_HOLD:
++		if (!hw->soc->bias_set_combo)
++			break;
++		/* bias-bus-hold takes no argument; its presence means enable. */
++		err = hw->soc->bias_set_combo(hw, desc, MTK_BUS_HOLD,
++					      MTK_ENABLE);
++		break;
+ 	case PIN_CONFIG_INPUT_ENABLE:
+ 		/* regard all non-zero value as enable */
+ 		err = mtk_hw_set_value(hw, desc, PINCTRL_PIN_REG_IES, !!arg);
+@@ -346,6 +368,7 @@ static int mtk_pinconf_set(struct pinctrl_dev *pctldev, unsigned int pin,
+ 		err = hw->soc->adv_drive_set(hw, desc, arg);
+ 		break;
+ 	}
++	mutex_unlock(&hw->pinconf_lock);
+ 
+ 	return err;
+ }
+@@ -933,11 +956,28 @@ static int mtk_gpio_set_config(struct gpio_chip *chip, unsigned int offset,
+ 	    desc->eint.eint_n == EINT_NA)
+ 		return -ENOTSUPP;
+ 
++	/*
++	 * Not every EINT has debounce hardware, the virtual GPIOs among them.
++	 * Report that as unsupported so gpiolib treats the request as optional
++	 * rather than warning about an -EINVAL from the EINT driver.
++	 */
++	if (!hw->eint->pins[desc->eint.eint_n].debounce)
++		return -ENOTSUPP;
++
+ 	debounce = pinconf_to_config_argument(config);
+ 
+ 	return mtk_eint_set_debounce(hw->eint, desc->eint.eint_n, debounce);
+ }
+ 
++static void mtk_pinctrl_gpio_range_init(struct mtk_pinctrl *hw, struct gpio_chip *chip)
++{
++	hw->range.name = "mtk_pinctrl_gpio_range";
++	hw->range.id = 0;
++	hw->range.pin_base = 0;
++	hw->range.base = chip->base;
++	hw->range.npins = hw->soc->npins;
++}
++
+ static int mtk_build_gpiochip(struct mtk_pinctrl *hw)
+ {
+ 	struct gpio_chip *chip = &hw->chip;
+@@ -961,9 +1001,18 @@ static int mtk_build_gpiochip(struct mtk_pinctrl *hw)
+ 	if (ret < 0)
+ 		return ret;
+ 
++	mtk_pinctrl_gpio_range_init(hw, chip);
++
+ 	return 0;
+ }
+ 
++static void mtk_pinctrl_acpi_free_interrupts(void *data)
++{
++	struct gpio_chip *chip = data;
++
++	acpi_gpiochip_free_interrupts(chip);
++}
++
+ static int mtk_pctrl_build_state(struct platform_device *pdev)
+ {
+ 	struct mtk_pinctrl *hw = platform_get_drvdata(pdev);
+@@ -994,11 +1043,17 @@ static int mtk_pctrl_build_state(struct platform_device *pdev)
+ 	return 0;
+ }
+ 
++static void mtk_paris_unregister_instance(void *data)
++{
++	mtk_pinctrl_unregister_instance(data);
++}
++
+ int mtk_paris_pinctrl_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+ 	struct pinctrl_pin_desc *pins;
+ 	struct mtk_pinctrl *hw;
++	struct fwnode_handle *fwnode = dev_fwnode(&pdev->dev);
+ 	int err, i;
+ 
+ 	hw = devm_kzalloc(&pdev->dev, sizeof(*hw), GFP_KERNEL);
+@@ -1023,18 +1078,23 @@ int mtk_paris_pinctrl_probe(struct platform_device *pdev)
+ 		return -ENOMEM;
+ 
+ 	for (i = 0; i < hw->soc->nbase_names; i++) {
+-		hw->base[i] = devm_platform_ioremap_resource_byname(pdev,
+-					hw->soc->base_names[i]);
++		hw->base[i] = is_of_node(fwnode)
++			? devm_platform_ioremap_resource_byname(pdev, hw->soc->base_names[i])
++			: devm_platform_get_and_ioremap_resource(pdev, i, NULL);
+ 		if (IS_ERR(hw->base[i]))
+ 			return PTR_ERR(hw->base[i]);
+ 	}
+ 
+ 	hw->nbase = hw->soc->nbase_names;
+ 
+-	hw->rsel_si_unit = of_property_read_bool(hw->dev->of_node,
++	if (is_of_node(fwnode))
++		hw->rsel_si_unit = of_property_read_bool(hw->dev->of_node,
+ 						 "mediatek,rsel-resistance-in-si-unit");
++	else
++		hw->rsel_si_unit = false;
+ 
+ 	spin_lock_init(&hw->lock);
++	mutex_init(&hw->pinconf_lock);
+ 
+ 	err = mtk_pctrl_build_state(pdev);
+ 	if (err)
+@@ -1074,11 +1134,38 @@ int mtk_paris_pinctrl_probe(struct platform_device *pdev)
+ 		dev_warn(&pdev->dev,
+ 			 "Failed to add EINT, but pinctrl still can work\n");
+ 
++	/*
++	 * Publish the instance for mtk_pinctrl_program_bias_by_gpio() before
++	 * the gpiochip is added: the helper only needs the regmaps and SoC
++	 * table, and a failure to install the devm unregister action then
++	 * has nothing non-devm to unwind.
++	 */
++	mtk_pinctrl_register_instance(hw);
++
++	err = devm_add_action_or_reset(dev, mtk_paris_unregister_instance, hw);
++	if (err)
++		return err;
++
+ 	/* Build gpiochip should be after pinctrl_enable is done */
+ 	err = mtk_build_gpiochip(hw);
+ 	if (err)
+ 		return dev_err_probe(dev, err, "Failed to add gpio_chip\n");
+ 
++	pinctrl_add_gpio_range(hw->pctrl, &hw->range);
++	if (hw->eint) {
++		acpi_gpiochip_request_interrupts(&hw->chip);
++
++		err = devm_add_action_or_reset(dev,
++					       mtk_pinctrl_acpi_free_interrupts,
++					       &hw->chip);
++		if (err) {
++			pinctrl_remove_gpio_range(hw->pctrl, &hw->range);
++			gpiochip_remove(&hw->chip);
++			return dev_err_probe(dev, err,
++					     "Failed to add ACPI GPIO cleanup\n");
++		}
++	}
++
+ 	platform_set_drvdata(pdev, hw);
+ 
+ 	return 0;
+diff --git a/drivers/spi/spi-mt65xx.c b/drivers/spi/spi-mt65xx.c
+index b845a599f..809aca2d4 100644
+--- a/drivers/spi/spi-mt65xx.c
++++ b/drivers/spi/spi-mt65xx.c
+@@ -4,6 +4,7 @@
+  * Author: Leilk Liu <leilk.liu@mediatek.com>
+  */
+ 
++#include <linux/acpi.h>
+ #include <linux/clk.h>
+ #include <linux/device.h>
+ #include <linux/err.h>
+@@ -17,10 +18,15 @@
+ #include <linux/platform_device.h>
+ #include <linux/platform_data/spi-mt65xx.h>
+ #include <linux/pm_runtime.h>
++#include <linux/property.h>
+ #include <linux/spi/spi.h>
+ #include <linux/spi/spi-mem.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/pm_qos.h>
++#include <linux/soc/mediatek/mtk-pwrap.h>
++
++#define MTK_SPI_CLK_FREQ_DEFAULT	52000000  /* 52 MHz default SPI clock */
++#define MTK_SPI_AUTOSUSPEND_DELAY_MS	100
+ 
+ #define SPI_CFG0_REG			0x0000
+ #define SPI_CFG1_REG			0x0004
+@@ -155,6 +161,10 @@ struct mtk_spi_compatible {
+  * @dev:		Device pointer
+  * @tx_dma:		DMA start for SPI-MEM TX
+  * @rx_dma:		DMA start for SPI-MEM RX
++ * @pwrap_ctrl:	Power Wrap control data for ACPI-enumerated controllers
++ * @power_state:	True only when Power Wrap has confirmed controller D0
++ * @pwrap_state_unknown:	A D-state request failed without confirmed recovery
++ * @d3_retry_used:	Automatic D3 retry used for this idle period
+  */
+ struct mtk_spi {
+ 	void __iomem *base;
+@@ -175,6 +185,10 @@ struct mtk_spi {
+ 	struct device *dev;
+ 	dma_addr_t tx_dma;
+ 	dma_addr_t rx_dma;
++	void *pwrap_ctrl;
++	bool power_state;
++	bool pwrap_state_unknown;
++	bool d3_retry_used;
+ };
+ 
+ static const struct mtk_spi_compatible mtk_common_compat;
+@@ -281,6 +295,12 @@ static const struct of_device_id mtk_spi_of_match[] = {
+ };
+ MODULE_DEVICE_TABLE(of, mtk_spi_of_match);
+ 
++static const struct acpi_device_id mtk_spi_acpi_match[] = {
++	{ "NVDA0210", (kernel_ulong_t)&mtk_ipm_compat },
++	{}
++};
++MODULE_DEVICE_TABLE(acpi, mtk_spi_acpi_match);
++
+ static void mtk_spi_reset(struct mtk_spi *mdata)
+ {
+ 	u32 reg_val;
+@@ -471,6 +491,12 @@ static int mtk_spi_hw_init(struct spi_controller *host,
+ static int mtk_spi_prepare_message(struct spi_controller *host,
+ 				   struct spi_message *msg)
+ {
++	struct mtk_spi *mdata = spi_controller_get_devdata(host);
++
++	if (mdata->pwrap_state_unknown)
++		return -EIO;
++
++	mdata->d3_retry_used = false;
+ 	return mtk_spi_hw_init(host, msg->spi);
+ }
+ 
+@@ -563,7 +589,7 @@ static void mtk_spi_setup_packet(struct spi_controller *host)
+ 	writel(reg_val, mdata->base + SPI_CFG1_REG);
+ }
+ 
+-inline u32 mtk_spi_set_nbit(u32 nbit)
++static inline u32 mtk_spi_set_nbit(u32 nbit)
+ {
+ 	switch (nbit) {
+ 	default:
+@@ -1002,6 +1028,10 @@ static int mtk_spi_mem_exec_op(struct spi_mem *mem,
+ 	char *tx_tmp_buf, *rx_tmp_buf;
+ 	int ret = 0;
+ 
++	if (mdata->pwrap_state_unknown)
++		return -EIO;
++
++	mdata->d3_retry_used = false;
+ 	mdata->use_spimem = true;
+ 	reinit_completion(&mdata->spimem_done);
+ 
+@@ -1172,12 +1202,134 @@ static const struct spi_controller_mem_caps mtk_spi_mem_caps = {
+ 	.per_op_freq = true,
+ };
+ 
++static int mtk_spi_init_pad_sel(struct device *dev, struct mtk_spi *mdata)
++{
++	int i;
++
++	mdata->pad_num = of_property_count_u32_elems(dev->of_node,
++			"mediatek,pad-select");
++	if (mdata->pad_num < 0)
++		return dev_err_probe(dev, -EINVAL,
++			"No 'mediatek,pad-select' property\n");
++
++	mdata->pad_sel = devm_kmalloc_array(dev, mdata->pad_num,
++						sizeof(u32), GFP_KERNEL);
++	if (!mdata->pad_sel)
++		return -ENOMEM;
++
++	for (i = 0; i < mdata->pad_num; i++) {
++		of_property_read_u32_index(dev->of_node,
++						"mediatek,pad-select",
++						i, &mdata->pad_sel[i]);
++		if (mdata->pad_sel[i] > MT8173_SPI_MAX_PAD_SEL)
++			return dev_err_probe(dev, -EINVAL,
++							"wrong pad-sel[%d]: %u\n",
++							i, mdata->pad_sel[i]);
++	}
++	return 0;
++}
++
++static int mtk_spi_init_clocks_of(struct device *dev, struct mtk_spi *mdata)
++{
++	int ret;
++
++	mdata->parent_clk = devm_clk_get(dev, "parent-clk");
++	if (IS_ERR(mdata->parent_clk))
++		return dev_err_probe(dev, PTR_ERR(mdata->parent_clk),
++						"failed to get parent-clk\n");
++
++	mdata->sel_clk = devm_clk_get(dev, "sel-clk");
++	if (IS_ERR(mdata->sel_clk))
++		return dev_err_probe(dev, PTR_ERR(mdata->sel_clk),
++						"failed to get sel-clk\n");
++
++	mdata->spi_clk = devm_clk_get(dev, "spi-clk");
++	if (IS_ERR(mdata->spi_clk))
++		return dev_err_probe(dev, PTR_ERR(mdata->spi_clk),
++						"failed to get spi-clk\n");
++
++	mdata->spi_hclk = devm_clk_get_optional(dev, "hclk");
++	if (IS_ERR(mdata->spi_hclk))
++		return dev_err_probe(dev, PTR_ERR(mdata->spi_hclk),
++						"failed to get hclk\n");
++
++	ret = clk_set_parent(mdata->sel_clk, mdata->parent_clk);
++	if (ret < 0)
++		return dev_err_probe(dev, ret, "failed to clk_set_parent\n");
++
++	ret = clk_prepare_enable(mdata->spi_hclk);
++	if (ret < 0)
++		return dev_err_probe(dev, ret, "failed to enable hclk\n");
++
++	ret = clk_prepare_enable(mdata->spi_clk);
++	if (ret < 0) {
++		clk_disable_unprepare(mdata->spi_hclk);
++		return dev_err_probe(dev, ret, "failed to enable spi_clk\n");
++	}
++
++	mdata->spi_clk_hz = clk_get_rate(mdata->spi_clk);
++
++	if (mdata->dev_comp->no_need_unprepare) {
++		clk_disable(mdata->spi_clk);
++		clk_disable(mdata->spi_hclk);
++	} else {
++		clk_disable_unprepare(mdata->spi_clk);
++		clk_disable_unprepare(mdata->spi_hclk);
++	}
++
++	return 0;
++}
++
++#ifdef CONFIG_ACPI
++static int mtk_spi_init_clocks_acpi(struct device *dev, struct mtk_spi *mdata)
++{
++	struct acpi_device *adev = ACPI_COMPANION(dev);
++	struct acpi_buffer buffer = { ACPI_ALLOCATE_BUFFER, NULL };
++	acpi_status status;
++	const char *path;
++	int ret;
++
++	if (!adev)
++		return -ENODEV;
++
++	if (device_property_read_u32(dev, "clock-frequency",
++						&mdata->spi_clk_hz))
++		mdata->spi_clk_hz = MTK_SPI_CLK_FREQ_DEFAULT;
++
++	status = acpi_get_name(adev->handle, ACPI_FULL_PATHNAME, &buffer);
++	if (ACPI_FAILURE(status))
++		return dev_err_probe(dev, -EINVAL, "failed to get ACPI path\n");
++	path = buffer.pointer;
++
++	mdata->pwrap_ctrl = mtk_pwrap_dev_probe(path);
++	if (!mdata->pwrap_ctrl) {
++		ret = dev_err_probe(dev, -ENODEV,
++				    "pwrap probe failed for %s\n", path);
++		goto out_free;
++	}
++
++	mdata->power_state = true;
++	ret = 0;
++
++out_free:
++	ACPI_FREE(buffer.pointer);
++	return ret;
++}
++#else
++static int mtk_spi_init_clocks_acpi(struct device *dev, struct mtk_spi *mdata)
++{
++	return -ENODEV;
++}
++#endif
++
+ static int mtk_spi_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+ 	struct spi_controller *host;
+ 	struct mtk_spi *mdata;
+-	int i, irq, ret, addr_bits;
++	int irq, ret, addr_bits;
++	bool has_of = dev->of_node != NULL;
++	bool has_acpi = has_acpi_companion(dev);
+ 
+ 	host = devm_spi_alloc_host(dev, sizeof(*mdata));
+ 	if (!host)
+@@ -1214,27 +1366,10 @@ static int mtk_spi_probe(struct platform_device *pdev)
+ 		init_completion(&mdata->spimem_done);
+ 	}
+ 
+-	if (mdata->dev_comp->need_pad_sel) {
+-		mdata->pad_num = of_property_count_u32_elems(dev->of_node,
+-			"mediatek,pad-select");
+-		if (mdata->pad_num < 0)
+-			return dev_err_probe(dev, -EINVAL,
+-				"No 'mediatek,pad-select' property\n");
+-
+-		mdata->pad_sel = devm_kmalloc_array(dev, mdata->pad_num,
+-						    sizeof(u32), GFP_KERNEL);
+-		if (!mdata->pad_sel)
+-			return -ENOMEM;
+-
+-		for (i = 0; i < mdata->pad_num; i++) {
+-			of_property_read_u32_index(dev->of_node,
+-						   "mediatek,pad-select",
+-						   i, &mdata->pad_sel[i]);
+-			if (mdata->pad_sel[i] > MT8173_SPI_MAX_PAD_SEL)
+-				return dev_err_probe(dev, -EINVAL,
+-						     "wrong pad-sel[%d]: %u\n",
+-						     i, mdata->pad_sel[i]);
+-		}
++	if (mdata->dev_comp->need_pad_sel && has_of) {
++		ret = mtk_spi_init_pad_sel(dev, mdata);
++		if (ret)
++			return ret;
+ 	}
+ 
+ 	platform_set_drvdata(pdev, host);
+@@ -1254,58 +1389,32 @@ static int mtk_spi_probe(struct platform_device *pdev)
+ 	else
+ 		dma_set_max_seg_size(dev, SZ_256K);
+ 
+-	mdata->parent_clk = devm_clk_get(dev, "parent-clk");
+-	if (IS_ERR(mdata->parent_clk))
+-		return dev_err_probe(dev, PTR_ERR(mdata->parent_clk),
+-				     "failed to get parent-clk\n");
+-
+-	mdata->sel_clk = devm_clk_get(dev, "sel-clk");
+-	if (IS_ERR(mdata->sel_clk))
+-		return dev_err_probe(dev, PTR_ERR(mdata->sel_clk), "failed to get sel-clk\n");
+-
+-	mdata->spi_clk = devm_clk_get(dev, "spi-clk");
+-	if (IS_ERR(mdata->spi_clk))
+-		return dev_err_probe(dev, PTR_ERR(mdata->spi_clk), "failed to get spi-clk\n");
+-
+-	mdata->spi_hclk = devm_clk_get_optional(dev, "hclk");
+-	if (IS_ERR(mdata->spi_hclk))
+-		return dev_err_probe(dev, PTR_ERR(mdata->spi_hclk), "failed to get hclk\n");
+-
+-	ret = clk_set_parent(mdata->sel_clk, mdata->parent_clk);
+-	if (ret < 0)
+-		return dev_err_probe(dev, ret, "failed to clk_set_parent\n");
+-
+-	ret = clk_prepare_enable(mdata->spi_hclk);
+-	if (ret < 0)
+-		return dev_err_probe(dev, ret, "failed to enable hclk\n");
+-
+-	ret = clk_prepare_enable(mdata->spi_clk);
+-	if (ret < 0) {
+-		clk_disable_unprepare(mdata->spi_hclk);
+-		return dev_err_probe(dev, ret, "failed to enable spi_clk\n");
+-	}
+-
+-	mdata->spi_clk_hz = clk_get_rate(mdata->spi_clk);
+-
+-	if (mdata->dev_comp->no_need_unprepare) {
+-		clk_disable(mdata->spi_clk);
+-		clk_disable(mdata->spi_hclk);
++	if (has_of) {
++		ret = mtk_spi_init_clocks_of(dev, mdata);
++	} else if (has_acpi) {
++		/* ACPI: clocks are managed by firmware via SSPM/SCMI */
++		ret = mtk_spi_init_clocks_acpi(dev, mdata);
+ 	} else {
+-		clk_disable_unprepare(mdata->spi_clk);
+-		clk_disable_unprepare(mdata->spi_hclk);
++		return dev_err_probe(dev, -ENODEV, "no OF or ACPI node\n");
+ 	}
++	if (ret)
++		return ret;
+ 
+ 	cpu_latency_qos_add_request(&mdata->qos_request, PM_QOS_DEFAULT_VALUE);
+ 
+-	if (mdata->dev_comp->need_pad_sel) {
+-		if (mdata->pad_num != host->num_chipselect)
+-			return dev_err_probe(dev, -EINVAL,
++	if (mdata->dev_comp->need_pad_sel && has_of) {
++		if (mdata->pad_num != host->num_chipselect) {
++			ret = dev_err_probe(dev, -EINVAL,
+ 				"pad_num does not match num_chipselect(%d != %d)\n",
+ 				mdata->pad_num, host->num_chipselect);
++			goto err_cleanup;
++		}
+ 
+-		if (!host->cs_gpiods && host->num_chipselect > 1)
+-			return dev_err_probe(dev, -EINVAL,
++		if (!host->cs_gpiods && host->num_chipselect > 1) {
++			ret = dev_err_probe(dev, -EINVAL,
+ 				"cs_gpios not specified and num_chipselect > 1\n");
++			goto err_cleanup;
++		}
+ 	}
+ 
+ 	if (mdata->dev_comp->dma_ext)
+@@ -1320,18 +1429,51 @@ static int mtk_spi_probe(struct platform_device *pdev)
+ 	ret = devm_request_threaded_irq(dev, irq, mtk_spi_interrupt,
+ 					mtk_spi_interrupt_thread,
+ 					IRQF_ONESHOT, dev_name(dev), host);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "failed to register irq\n");
++	if (ret) {
++		dev_err_probe(dev, ret, "failed to register irq\n");
++		goto err_cleanup;
++	}
+ 
++	/*
++	 * ACPI: the pwrap is powered on in probe and the clk pointers are
++	 * NULL, so the controller is genuinely active here. On the DT path
++	 * the clocks are disabled at the end of mtk_spi_init_clocks_of(), so
++	 * declaring the device active would skip the first runtime_resume and
++	 * run transfers against gated clocks. Only mark active for ACPI.
++	 */
++	if (has_acpi) {
++		ret = pm_runtime_set_active(dev);
++		if (ret) {
++			dev_err_probe(dev, ret, "failed to set runtime active\n");
++			goto err_cleanup;
++		}
++		/* Configure autosuspend before runtime PM can idle the controller. */
++		pm_runtime_set_autosuspend_delay(dev, MTK_SPI_AUTOSUSPEND_DELAY_MS);
++		pm_runtime_use_autosuspend(dev);
++	}
+ 	pm_runtime_enable(dev);
+ 
+ 	ret = spi_register_controller(host);
+ 	if (ret) {
+ 		pm_runtime_disable(dev);
+-		return dev_err_probe(dev, ret, "failed to register host\n");
++		if (has_acpi)
++			pm_runtime_dont_use_autosuspend(dev);
++		dev_err_probe(dev, ret, "failed to register host\n");
++		goto err_cleanup;
+ 	}
++	if (has_acpi)
++		pm_request_autosuspend(dev);
+ 
+ 	return 0;
++
++err_cleanup:
++	cpu_latency_qos_remove_request(&mdata->qos_request);
++	if (has_acpi && mdata->pwrap_ctrl) {
++		mtk_pwrap_dev_remove(mdata->pwrap_ctrl);
++		mdata->pwrap_ctrl = NULL;
++		mdata->power_state = false;
++	}
++	return ret;
+ }
+ 
+ static void mtk_spi_remove(struct platform_device *pdev)
+@@ -1349,6 +1491,9 @@ static void mtk_spi_remove(struct platform_device *pdev)
+ 	ret = pm_runtime_get_sync(&pdev->dev);
+ 	if (ret < 0) {
+ 		dev_warn(&pdev->dev, "Failed to resume hardware (%pe)\n", ERR_PTR(ret));
++	} else if (has_acpi_companion(&pdev->dev) && !mdata->power_state) {
++		dev_warn(&pdev->dev,
++			 "power state unconfirmed, skipping hardware reset\n");
+ 	} else {
+ 		/*
+ 		 * If pm runtime resume failed, clks are disabled and
+@@ -1363,8 +1508,35 @@ static void mtk_spi_remove(struct platform_device *pdev)
+ 		}
+ 	}
+ 
++	if (has_acpi_companion(&pdev->dev) && mdata->pwrap_ctrl) {
++		mtk_pwrap_dev_remove(mdata->pwrap_ctrl);
++		mdata->pwrap_ctrl = NULL;
++		mdata->power_state = false;
++	}
++
+ 	pm_runtime_put_noidle(&pdev->dev);
+ 	pm_runtime_disable(&pdev->dev);
++	if (has_acpi_companion(&pdev->dev))
++		pm_runtime_dont_use_autosuspend(&pdev->dev);
++}
++
++static int mtk_spi_pwrap_resume(struct device *dev, struct mtk_spi *mdata)
++{
++	int ret;
++
++	if (!has_acpi_companion(dev) || !mdata->pwrap_ctrl ||
++	    mdata->power_state)
++		return 0;
++
++	ret = mtk_pwrap_dev_resume(mdata->pwrap_ctrl, 0);
++	if (ret) {
++		mdata->pwrap_state_unknown = true;
++		return ret;
++	}
++
++	mdata->power_state = true;
++	mdata->pwrap_state_unknown = false;
++	return 0;
+ }
+ 
+ static int mtk_spi_suspend(struct device *dev)
+@@ -1373,6 +1545,12 @@ static int mtk_spi_suspend(struct device *dev)
+ 	struct spi_controller *host = dev_get_drvdata(dev);
+ 	struct mtk_spi *mdata = spi_controller_get_devdata(host);
+ 
++	/* Do not skip D3 after a previous failed D-state recovery. */
++	if (mdata->pwrap_state_unknown) {
++		dev_err(dev, "pwrap state unconfirmed, aborting suspend\n");
++		return -EIO;
++	}
++
+ 	ret = spi_controller_suspend(host);
+ 	if (ret)
+ 		return ret;
+@@ -1382,18 +1560,35 @@ static int mtk_spi_suspend(struct device *dev)
+ 		clk_disable_unprepare(mdata->spi_hclk);
+ 	}
+ 
+-	pinctrl_pm_select_sleep_state(dev);
++	if (dev->of_node)
++		pinctrl_pm_select_sleep_state(dev);
+ 
+ 	return 0;
+ }
+ 
+ static int mtk_spi_resume(struct device *dev)
+ {
++	bool clocks_enabled = false;
+ 	int ret;
+ 	struct spi_controller *host = dev_get_drvdata(dev);
+ 	struct mtk_spi *mdata = spi_controller_get_devdata(host);
+ 
+-	pinctrl_pm_select_default_state(dev);
++	/*
++	 * A failed noirq D3 request may still have reached firmware.  The PM
++	 * core skips ->resume_noirq() for the device whose ->suspend_noirq()
++	 * failed, so confirm D0 here before enabling clocks or reopening the
++	 * SPI queue.
++	 */
++	if (!pm_runtime_suspended(dev)) {
++		ret = mtk_spi_pwrap_resume(dev, mdata);
++		if (ret) {
++			dev_err(dev, "pwrap resume recovery failed (%d)\n", ret);
++			return ret;
++		}
++	}
++
++	if (dev->of_node)
++		pinctrl_pm_select_default_state(dev);
+ 
+ 	if (!pm_runtime_suspended(dev)) {
+ 		ret = clk_prepare_enable(mdata->spi_clk);
+@@ -1408,21 +1603,79 @@ static int mtk_spi_resume(struct device *dev)
+ 			clk_disable_unprepare(mdata->spi_clk);
+ 			return ret;
+ 		}
++		clocks_enabled = true;
+ 	}
+ 
+ 	ret = spi_controller_resume(host);
+-	if (ret < 0) {
+-		clk_disable_unprepare(mdata->spi_clk);
++	if (ret < 0 && clocks_enabled) {
+ 		clk_disable_unprepare(mdata->spi_hclk);
++		clk_disable_unprepare(mdata->spi_clk);
+ 	}
+ 
+ 	return ret;
+ }
+ 
++static int mtk_spi_suspend_noirq(struct device *dev)
++{
++	struct spi_controller *host = dev_get_drvdata(dev);
++	struct mtk_spi *mdata = spi_controller_get_devdata(host);
++	int ret, rollback_ret;
++
++	if (has_acpi_companion(dev) && mdata->pwrap_ctrl && mdata->power_state) {
++		ret = mtk_pwrap_dev_suspend(mdata->pwrap_ctrl, 0);
++		/* A failed request leaves the hardware state ambiguous. */
++		mdata->power_state = false;
++		mdata->pwrap_state_unknown = !!ret;
++		if (ret) {
++			dev_err(dev, "pwrap suspend failed (%d)\n", ret);
++
++			rollback_ret = mtk_spi_pwrap_resume(dev, mdata);
++			if (rollback_ret)
++				dev_err(dev, "pwrap D0 rollback failed (%d)\n",
++					rollback_ret);
++			return ret;
++		}
++	}
++
++	return 0;
++}
++
++static int mtk_spi_resume_noirq(struct device *dev)
++{
++	struct spi_controller *host = dev_get_drvdata(dev);
++	struct mtk_spi *mdata = spi_controller_get_devdata(host);
++	int ret;
++
++	/*
++	 * If the device was runtime suspended across system sleep, the pwrap
++	 * is intentionally off. Leave it off and let the next transfer's
++	 * runtime_resume power it on. Otherwise we would power it back on for
++	 * a device that stays runtime suspended, leaking power on an idle
++	 * controller that may never see another transaction.
++	 */
++	if (pm_runtime_status_suspended(dev))
++		return 0;
++
++	ret = mtk_spi_pwrap_resume(dev, mdata);
++	if (ret) {
++		dev_err(dev, "pwrap resume failed (%d)\n", ret);
++		return ret;
++	}
++
++	return 0;
++}
++
++static int mtk_spi_runtime_resume(struct device *dev);
++
+ static int mtk_spi_runtime_suspend(struct device *dev)
+ {
+ 	struct spi_controller *host = dev_get_drvdata(dev);
+ 	struct mtk_spi *mdata = spi_controller_get_devdata(host);
++	int ret, rollback_ret;
++
++	/* A failed system resume left D0 unconfirmed and clocks disabled. */
++	if (mdata->pwrap_state_unknown)
++		return -EBUSY;
+ 
+ 	if (mdata->dev_comp->no_need_unprepare) {
+ 		clk_disable(mdata->spi_clk);
+@@ -1432,6 +1685,36 @@ static int mtk_spi_runtime_suspend(struct device *dev)
+ 		clk_disable_unprepare(mdata->spi_hclk);
+ 	}
+ 
++	if (has_acpi_companion(dev) && mdata->pwrap_ctrl && mdata->power_state) {
++		ret = mtk_pwrap_dev_suspend(mdata->pwrap_ctrl, 0);
++		/* A failed request leaves the hardware state ambiguous. */
++		mdata->power_state = false;
++		mdata->pwrap_state_unknown = !!ret;
++		if (ret) {
++			dev_err(dev, "pwrap suspend failed (%d)\n", ret);
++
++			rollback_ret = mtk_spi_runtime_resume(dev);
++			if (rollback_ret) {
++				dev_err(dev, "pwrap D0 rollback failed (%d)\n",
++					rollback_ret);
++				/*
++				 * Reporting an error would leave runtime PM active with
++				 * clocks off and D0 unconfirmed. Complete suspend so the
++				 * normal resume path retries D0 before enabling clocks.
++				 */
++				return 0;
++			}
++
++			/* Keep D0 active; retry once without repeated SSPM polling. */
++			if (!mdata->d3_retry_used) {
++				mdata->d3_retry_used = true;
++				pm_runtime_mark_last_busy(dev);
++			}
++			return -EBUSY;
++		}
++		mdata->d3_retry_used = false;
++	}
++
+ 	return 0;
+ }
+ 
+@@ -1441,6 +1724,22 @@ static int mtk_spi_runtime_resume(struct device *dev)
+ 	struct mtk_spi *mdata = spi_controller_get_devdata(host);
+ 	int ret;
+ 
++	if (has_acpi_companion(dev) && mdata->pwrap_ctrl && !mdata->power_state) {
++		ret = mtk_pwrap_dev_resume(mdata->pwrap_ctrl, 0);
++		if (ret) {
++			mdata->pwrap_state_unknown = true;
++			/*
++			 * Keep a firmware timeout retryable. Runtime PM still leaves
++			 * the device suspended, while -EAGAIN avoids permanently
++			 * setting runtime_error for this transient failure.
++			 */
++			dev_err(dev, "pwrap resume failed (%d)\n", ret);
++			return ret == -ETIMEDOUT ? -EAGAIN : ret;
++		}
++		mdata->power_state = true;
++		mdata->pwrap_state_unknown = false;
++	}
++
+ 	if (mdata->dev_comp->no_need_unprepare) {
+ 		ret = clk_enable(mdata->spi_clk);
+ 		if (ret < 0) {
+@@ -1473,6 +1772,7 @@ static int mtk_spi_runtime_resume(struct device *dev)
+ 
+ static const struct dev_pm_ops mtk_spi_pm = {
+ 	SYSTEM_SLEEP_PM_OPS(mtk_spi_suspend, mtk_spi_resume)
++	NOIRQ_SYSTEM_SLEEP_PM_OPS(mtk_spi_suspend_noirq, mtk_spi_resume_noirq)
+ 	RUNTIME_PM_OPS(mtk_spi_runtime_suspend, mtk_spi_runtime_resume, NULL)
+ };
+ 
+@@ -1481,6 +1781,7 @@ static struct platform_driver mtk_spi_driver = {
+ 		.name = "mtk-spi",
+ 		.pm	= pm_ptr(&mtk_spi_pm),
+ 		.of_match_table = mtk_spi_of_match,
++		.acpi_match_table = ACPI_PTR(mtk_spi_acpi_match),
+ 	},
+ 	.probe = mtk_spi_probe,
+ 	.remove = mtk_spi_remove,
+diff --git a/include/linux/gpio/driver.h b/include/linux/gpio/driver.h
+index 17511434e..be3ab142d 100644
+--- a/include/linux/gpio/driver.h
++++ b/include/linux/gpio/driver.h
+@@ -630,6 +630,14 @@ int devm_gpiochip_add_data_with_key(struct device *dev, struct gpio_chip *gc,
+ 				    void *data, struct lock_class_key *lock_key,
+ 				    struct lock_class_key *request_key);
+ 
++#ifdef CONFIG_GPIO_ACPI
++void acpi_gpiochip_request_interrupts(struct gpio_chip *chip);
++void acpi_gpiochip_free_interrupts(struct gpio_chip *chip);
++#else
++static inline void acpi_gpiochip_request_interrupts(struct gpio_chip *chip) { }
++static inline void acpi_gpiochip_free_interrupts(struct gpio_chip *chip) { }
++#endif
++
+ struct gpio_device *gpio_device_find(const void *data,
+ 				int (*match)(struct gpio_chip *gc,
+ 					     const void *data));
+diff --git a/include/linux/soc/mediatek/mtk-pinctrl.h b/include/linux/soc/mediatek/mtk-pinctrl.h
+new file mode 100644
+index 000000000..644d61d3a
+--- /dev/null
++++ b/include/linux/soc/mediatek/mtk-pinctrl.h
+@@ -0,0 +1,40 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Copyright (c) 2026 MediaTek Inc.
++ *
++ * Cross-driver interface into MediaTek pinctrl for programming pad
++ * bias by absolute SoC GPIO number, for drivers that receive pad
++ * configuration through their own ACPI resources rather than pinctrl
++ * states.
++ */
++#ifndef __LINUX_SOC_MEDIATEK_MTK_PINCTRL_H
++#define __LINUX_SOC_MEDIATEK_MTK_PINCTRL_H
++
++#include <linux/types.h>
++
++/* Pull-mode values accepted by mtk_pinctrl_program_bias_by_gpio(). */
++#define MTK_PIN_PULLDOWN	0
++#define MTK_PIN_PULLUP		1
++#define MTK_PIN_BUS_HOLD	2
++
++/* Enable/disable values accepted by mtk_pinctrl_program_bias_by_gpio(). */
++#define MTK_PIN_DISABLE		0
++#define MTK_PIN_ENABLE		1
++
++/**
++ * mtk_pinctrl_program_bias_by_gpio - program pad bias by absolute GPIO
++ * @gpio:   absolute SoC pin number (matches the ACPI PinFunction
++ *          pin_table entry).
++ * @pullup: one of MTK_PIN_PULLDOWN, MTK_PIN_PULLUP, MTK_PIN_BUS_HOLD.
++ * @arg:    MTK_PIN_ENABLE to apply, MTK_PIN_DISABLE to release.
++ *
++ * Returns 0 on success, -EPROBE_DEFER if no mtk_pinctrl instance has
++ * registered yet, -EINVAL if @pullup or @arg is not one of the values
++ * listed above or if more than one registered mtk_pinctrl owns @gpio,
++ * -ENODEV if no registered mtk_pinctrl owns @gpio, -EOPNOTSUPP if the
++ * owning controller has no bias_set_combo, or a negative error code from
++ * the underlying bias operation.
++ */
++int mtk_pinctrl_program_bias_by_gpio(unsigned int gpio, u32 pullup, u32 arg);
++
++#endif /* __LINUX_SOC_MEDIATEK_MTK_PINCTRL_H */

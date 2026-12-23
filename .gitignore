@@ -1,0 +1,67 @@
+# What never goes in the repository: everything the build, the tests and
+# a developer's node make, and every secret. The source of a release is
+# this tree; what it builds, and the keys that stamp it, stay on the
+# machine that made them.
+
+# Build output. cargo's and xtask's, under target/ at any depth (the
+# probes' own workspace has one too): programs, kernels, initramfs files,
+# the firmware, extensions, models, releases, test disks, and the
+# development ceremony (target/ceremony: every private key of the
+# organization's roots, Secure Boot PK, KEK and db, node CA, access CA and
+# config CA), the admin's credentials (target/admin.pki), the test signer
+# (target/signer.pki) and the run's own copies of all of it (target/run/).
+target/
+
+# Secrets wherever they land: private keys, certificates' keys and
+# credentials files, such as `ouro organization credentials` and `trust
+# signer` write, or a ceremony made outside target/.
+*.key
+*.pem
+*.pki
+*.p12
+*.pfx
+*.crt
+*.der
+/ceremony/
+
+# A machine's files, should one be made outside target/: its disk, its
+# firmware's flash and variables, its TPM's state, its data disk, its
+# memory setting, its monitor socket, and the Secure Boot keys install
+# writes beside a disk for real firmware.
+*.img
+*.vars
+*.fd
+*.tpm/
+*.nvme
+*.memory
+*.monitor
+*.enroll/
+*.auth
+
+# What the examples' walkthroughs build in place: each plugin's program,
+# copied into its extension folder, and the packed extensions and stamped
+# releases they make.
+/examples/plugins/*/*/bin/
+*.tar
+
+# Images and models made or fetched by hand.
+*.efi
+*.cpio
+*.erofs
+*.verity
+*.roothash
+*.gguf
+
+# Scratch.
+/outputs-tmp/
+*.log
+.env
+.envrc
+
+# Editors and operating systems.
+.DS_Store
+._*
+*.swp
+*~
+.idea/
+.vscode/

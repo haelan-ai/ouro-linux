@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+autobins = false
+name = "config"
+description = "Config documents, and the intake that routes them to their owners, collects verdicts and commits them."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+# The state package builds the config process, including its shutdown listener.
+[dependencies]
+platform = { path = "../../machine" }
+store = { path = "../store" }
+yaml = { path = "../yaml" }
+controller = { path = "../controller" }
+protocol = { path = "../../contract" }
+envelope = { path = "../envelope" }
+pki = { path = "../../machine/security/pki" }
+release = { path = "../../machine/security/release" }
+
+[dev-dependencies]
+store = { path = "../store", features = ["fixtures"] }

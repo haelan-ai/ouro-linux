@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "gguf"
+description = "GGUF, the model file format of llama.cpp and ggml: the header's metadata and tensor table, read, and weights dequantized to f32."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false

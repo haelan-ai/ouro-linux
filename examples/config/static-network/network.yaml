@@ -1,0 +1,60 @@
+# A static address and route in place of DHCP, a resolver, and a
+# hostname read from the node's own disk.
+api:
+  namespace: network
+  kind: Link
+  version: v1
+  facet: configuration
+spec:
+  name: lo
+  up: true
+---
+api:
+  namespace: network
+  kind: Link
+  version: v1
+  facet: configuration
+spec:
+  name: eth0
+  up: true
+---
+api:
+  namespace: network
+  kind: Address
+  version: v1
+  facet: configuration
+spec:
+  name: static
+  link: eth0
+  address: 10.0.2.20/24
+---
+api:
+  namespace: network
+  kind: Route
+  version: v1
+  facet: configuration
+spec:
+  name: default
+  to: default
+  via: 10.0.2.2
+---
+api:
+  namespace: network
+  kind: Resolver
+  version: v1
+  facet: configuration
+spec:
+  nameservers:
+    - 10.0.2.3
+  search:
+    - example.test
+---
+# Read from what the storage plugin publishes about the disk, so two
+# machines installed from the same file still get different names.
+api:
+  namespace: network
+  kind: Hostname
+  version: v1
+  facet: configuration
+spec:
+  hostname: node-${storage.Disk.v1.state/vda#serial}

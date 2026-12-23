@@ -1,0 +1,5 @@
+description: "example plugin: one thing a node can be asked to do once, offered as an intent that a person applies and an agent can be given as a tool"
+path: /extensions/lookup/bin/lookup
+type:
+  - lookup.Name.v1
+  - lookup.Name.v1.state

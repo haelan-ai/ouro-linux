@@ -1,0 +1,334 @@
+// SPDX-License-Identifier: MPL-2.0
+
+// The record store: typed records in memory, versioned writes, claims,
+// finalizers, watches and conditions. See the store library for what each
+// call means; this is its contract on the wire.
+syntax = "proto3";
+
+package store.v1;
+
+service Store {
+  rpc Get(Key) returns (Found);
+  // Read an answer to this particular request. Only the result is
+  // disclosed, subject to the same permissions and masking as Get.
+  rpc Report(Reservation) returns (Found);
+  // Follow an admitted request. The caller must be able to inspect
+  // and track both records at the time of this read.
+  rpc Outcome(Reservation) returns (Observation);
+  // A type's records, in pages: by ID, after `after`, at most `limit` of
+  // them and a few MiB, with `next` to ask for the rest.
+  rpc List(ListRequest) returns (Listed);
+  // Which types there are, how many records each holds and how many bytes,
+  // without the records: only the types the caller reads.
+  rpc Types(TypesRequest) returns (TypeCounts);
+  // Takes a secret: returns it and removes it. Only secrets; Get, List and
+  // Watch never show one.
+  rpc Fetch(Key) returns (Found);
+  // As Get and List, with sensitive values as they are: only for a writer
+  // (named in the `writer` metadata, the caller's own) holding a claim in
+  // the namespace each record belongs to, its owner, to apply them. Every
+  // other read, the owner's included, masks them. Records the writer
+  // doesn't own come masked here too.
+  rpc GetSensitive(Key) returns (Found);
+  rpc ListSensitive(Collection) returns (Listed);
+
+  // Opens a writer and holds it for as long as this call stays open: the
+  // first message names it, and nothing follows. Writes carry its ID in the
+  // `writer` metadata; when the call ends, however it ends, the store
+  // releases the writer's claims and clears the conditions it set.
+  rpc Open(OpenRequest) returns (stream Writer);
+  rpc Claim(ClaimRequest) returns (Done);
+  // Puts back persisted records the history kept, at boot: config's alone.
+  rpc Restore(Listed) returns (Done);
+  rpc Create(CreateRequest) returns (Record);
+  rpc Update(UpdateRequest) returns (Record);
+  rpc Delete(DeleteRequest) returns (Done);
+  rpc AddFinalizer(FinalizerRequest) returns (Done);
+  rpc RemoveFinalizer(FinalizerRequest) returns (Done);
+
+  // A snapshot, then every change, in order. The store ends a watch whose
+  // reader falls too far behind.
+  rpc Watch(Collection) returns (stream Event);
+  // The same over every record, with conditions.
+  rpc WatchAll(WatchAllRequest) returns (stream Event);
+
+  rpc SetCondition(SetConditionRequest) returns (Condition);
+  // Says what a namespace the writer holds a claim in is, and each
+  // condition it sets there, each with its description: the store
+  // publishes them as <namespace>.schema/default, refuses a second,
+  // different description of either, and refuses setting a condition no
+  // writer declared.
+  rpc Describe(DescribeRequest) returns (Done);
+  rpc Conditions(ConditionsRequest) returns (ConditionList);
+}
+
+message Key {
+  string namespace = 1;
+  string type = 2;
+  string id = 3;
+}
+
+message Collection {
+  string namespace = 1;
+  string type = 2;
+}
+
+enum Phase {
+  PHASE_ACTIVE = 0;
+  PHASE_DELETING = 1;
+}
+
+// A record's body: its fields, each a name and a value, in order, each
+// name once; or, for a type that holds text, not fields (a history object,
+// a blob, a document), its text as it is. One message for every type: the
+// store holds each value to its type's description and alone writes the
+// YAML it keeps.
+message Body {
+  oneof form {
+    Fields fields = 1;
+    bytes text = 2;
+  }
+}
+
+message Fields {
+  repeated Field fields = 1;
+}
+
+message Field {
+  string name = 1;
+  Value value = 2;
+}
+
+// A field's value: text, a list of values, or fields of its own.
+message Value {
+  oneof kind {
+    string text = 1;
+    Values list = 2;
+    Fields map = 3;
+  }
+}
+
+message Values {
+  repeated Value items = 1;
+}
+
+message Record {
+  Key key = 1;
+  uint64 version = 2;
+  Body spec = 3;
+  Phase phase = 4;
+  repeated string finalizers = 5;
+}
+
+message Found {
+  optional Record record = 1;
+}
+
+// The exact input and output selected when the request was admitted.
+message Reservation {
+  Key request = 1;
+  Key result = 2;
+  // Two opaque identities, 16 bytes each. The same addresses can belong
+  // to a different live engine or a later admission by this one.
+  bytes engine = 3;
+  bytes admission = 4;
+}
+
+// Empty for an absent, mismatched or undisclosed reservation. A visible
+// reservation echoes both keys and identities. Only an owner's report carries a record,
+// subject to the same masking and link filtering as Get.
+message Observation {
+  Reservation reservation = 1;
+  // waiting, running, acknowledged, done, failed, closed or expired.
+  string stage = 2;
+  Record record = 3;
+}
+
+message Listed {
+  repeated Record records = 1;
+  // Where the next page starts, when there's more: the `after` to ask with.
+  optional string next = 2;
+}
+
+// A Collection on the wire, fields 1 and 2 as its own, so a node a release
+// behind, which takes a Collection here, reads it as one and lists the whole
+// type, and an older client's Collection reads as a request for the first
+// page with no limit.
+message ListRequest {
+  string namespace = 1;
+  string type = 2;
+  // The ID after which the page starts; from the first when unset.
+  optional string after = 3;
+  // The most records the page holds; 0 for no more than the store's own
+  // bound on a page's bytes.
+  uint32 limit = 4;
+}
+
+message TypesRequest {
+  // One namespace's, or every one's when unset.
+  optional string namespace = 1;
+}
+
+message TypeCount {
+  string namespace = 1;
+  string type = 2;
+  uint64 records = 3;
+  uint64 bytes = 4;
+}
+
+message TypeCounts {
+  repeated TypeCount types = 1;
+}
+
+// A watch's opening snapshot, in parts of a few MiB each; `last` on the
+// final one. The client puts them back together as one snapshot.
+message SnapshotPart {
+  repeated Record records = 1;
+  bool last = 2;
+}
+
+message Done {}
+
+message OpenRequest {}
+
+message Writer {
+  uint64 id = 1;
+}
+
+message ClaimRequest {
+  repeated Collection collections = 1;
+  // Claims them as secret types, which only Fetch serves, to a caller whose
+  // permission names the kind, such as r:trust.Recovery.
+  bool secret = 8;
+  reserved 2;
+  // Claims them as intent types, which a client asks for by applying a
+  // document.
+  optional Intent intent = 3;
+  // Claims them as state that known-good marks leave out.
+  bool unmarked = 4;
+  // For state, what to publish after its class: its fields, each a fact
+  // or a measurement, as `config::schema::observed` writes them.
+  optional string schema = 5;
+  // Keeps their records across reboots, in the history on the `state`
+  // partition, and past their writer: published `persist: yes`.
+  bool persist = 6;
+  // Says each record is a file the writer holds, named by its SHA-256 in
+  // hex, which it serves on its holder socket: published `holding: yes`.
+  bool holding = 7;
+}
+
+message Intent {
+  // What applying one needs follows from its class: x on its type.
+  reserved 1;
+  // How long one is kept after it's asked for, in seconds; unset for
+  // config, kept until it's replaced.
+  optional uint64 lifetime = 2;
+  // What to publish after its class, for every intent, with or without
+  // a lifetime: a line `description:` saying what it is or does, then
+  // its fields, and what else a config kind says beside them (such as
+  // `permanent: yes`).
+  optional string schema = 3;
+}
+
+message CreateRequest {
+  Key key = 1;
+  Body spec = 2;
+}
+
+message UpdateRequest {
+  Key key = 1;
+  uint64 version = 2;
+  Body spec = 3;
+}
+
+message DeleteRequest {
+  Key key = 1;
+  uint64 version = 2;
+}
+
+message FinalizerRequest {
+  Key key = 1;
+  string name = 2;
+  // The exact revision the participant observed before doing the work.
+  uint64 version = 3;
+}
+
+message WatchAllRequest {}
+
+message Condition {
+  string namespace = 1;
+  string name = 2;
+  bool status = 3;
+  string reason = 4;
+  // When the status last changed, in UTC, as the store keeps it.
+  string since = 5;
+  // What its verdict was judged from: addresses of records, their fields,
+  // every record of a type, or conditions.
+  repeated string source = 6;
+}
+
+message SetConditionRequest {
+  string namespace = 1;
+  string name = 2;
+  bool status = 3;
+  string reason = 4;
+  // What its verdict was judged from, as Condition's source.
+  repeated string source = 5;
+}
+
+message DescribeRequest {
+  string namespace = 1;
+  string description = 2;
+  repeated DeclaredCondition conditions = 3;
+}
+
+message DeclaredCondition {
+  string name = 1;
+  string description = 2;
+}
+
+message ConditionsRequest {
+  // One namespace's, or every one's when unset.
+  optional string namespace = 1;
+}
+
+message ConditionList {
+  repeated Condition conditions = 1;
+}
+
+message Event {
+  oneof event {
+    Listed snapshot = 1;
+    Record created = 2;
+    Record updated = 3;
+    Record deleted = 4;
+    Condition condition = 5;
+    Condition cleared = 6;
+    SnapshotPart snapshot_part = 7;
+  }
+  // Only on a whole snapshot or its last part. This many disclosed
+  // condition reports follow before live changes. Absent means unknown.
+  optional uint32 initial_conditions = 8;
+}
+
+// Why the store refused a call, in the status's details; the status code
+// is the nearest gRPC one.
+message Refusal {
+  oneof refusal {
+    Key exists = 1;
+    Key not_found = 2;
+    Conflict conflict = 3;
+    Key unclaimed = 4;
+    Collection claimed = 5;
+    Key deleting = 6;
+    string denied = 7;
+    Key secret = 8;
+    Key not_secret = 9;
+    Key intent = 10;
+  }
+}
+
+message Conflict {
+  Key key = 1;
+  uint64 current = 2;
+}

@@ -1,0 +1,29 @@
+# The network's whole config, as an apply replaces it, with a hostname
+# read from the inventory: the machine named node-1 there gets its rack
+# in its name. The Hostname waits, accepted, until the fact is published.
+api:
+  namespace: network
+  kind: Link
+  version: v1
+  facet: configuration
+spec:
+  name: lo
+  up: true
+---
+api:
+  namespace: network
+  kind: Link
+  version: v1
+  facet: configuration
+spec:
+  name: eth0
+  up: true
+  dhcp: true
+---
+api:
+  namespace: network
+  kind: Hostname
+  version: v1
+  facet: configuration
+spec:
+  hostname: node-1-${facts.Device.v1.state/node-1#rack}

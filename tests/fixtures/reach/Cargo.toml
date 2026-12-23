@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "reach"
+description = "Test program for the reach fence: one user's three programs, each in its own Landlock domain, which the fence holds to their reach and scopes."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "reach"
+test = false
+bench = false
+
+[dependencies]
+platform = { path = "../../../src/machine", features = ["syscall"] }

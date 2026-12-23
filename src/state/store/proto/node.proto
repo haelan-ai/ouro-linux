@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: MPL-2.0
+
+// What changes the node itself rather than its state: upgrades, logs,
+// attestation and break-glass recovery. Rebooting and powering off are
+// intents, applied as documents: node.Reboot.v1 and node.Shutdown.v1.
+syntax = "proto3";
+
+package node.v1;
+
+service Node {
+  // A new OS image, to install to the idle slot and boot once: the first
+  // chunk gives the image's size, and the image follows in order. Then
+  // the extensions the image pins, if any, each the same way: its first
+  // chunk names it and gives its size. The node writes them to the
+  // extensions partition it isn't running from. Finish with a separate
+  // empty chunk with complete set. Done.transfer identifies this upload.
+  rpc Upgrade(stream Chunk) returns (Done);
+  // A whole node, to a node in install mode, which has no applied config
+  // and serves this call alone: chunks as an upgrade's, the first also
+  // giving the node's identity, its first config and the disk to install
+  // it on. The node checks each is the organization's and writes them to
+  // that disk.
+  rpc Install(stream Chunk) returns (Done);
+  // What the node's programs wrote, oldest first: one program's, or every
+  // program's merged by time; the last `tail` lines, or all kept; and,
+  // with `follow`, each new line as it is written, until the call ends.
+  rpc Logs(LogsRequest) returns (stream LogEntry);
+  // Evidence of what the node booted and has run since: a TPM quote over
+  // PCRs 0-7 and 10 with `nonce`, which the verifier chose so the quote
+  // can't be an old one, the attestation key, and the
+  // firmware's and IMA's logs, which replay to those values.
+  rpc Attest(AttestRequest) returns (Attestation);
+
+  // At the console: checks `phrase` with the TPM. If it's right, the use
+  // is measured into PCR 11 and recorded, and a new phrase waits to be
+  // fetched. apid refuses it.
+  rpc Recover(Phrase) returns (Done);
+}
+
+message Phrase {
+  optional string phrase = 1;
+}
+
+message AttestRequest {
+  bytes nonce = 1;
+  // The exporter value of the TLS session the request came over, which api
+  // sets, whatever the client sent; empty on the node's own socket. The
+  // TPM quotes SHA-256(nonce, exporter): attest::qualifying.
+  bytes exporter = 2;
+}
+
+message Attestation {
+  // TPMS_ATTEST, as the TPM signed it.
+  bytes attest = 1;
+  // The ECDSA signature's two halves.
+  bytes r = 2;
+  bytes s = 3;
+  // The attestation key's TPMT_PUBLIC.
+  bytes key = 4;
+  // The firmware's log, in the TCG's crypto-agile format.
+  bytes firmware_log = 6;
+  // IMA's binary measurement list.
+  bytes ima_log = 7;
+  // The TPM's certificate of the history's NV index, for the same nonce,
+  // by the same key: its TPMS_ATTEST and signature. Absent before the
+  // node's first change.
+  optional bytes history_attest = 8;
+  optional bytes history_r = 9;
+  optional bytes history_s = 10;
+  // The TPM's certificate of the history's checkpoint index, the same way.
+  optional bytes checkpoint_attest = 11;
+  optional bytes checkpoint_r = 12;
+  optional bytes checkpoint_s = 13;
+  // The release the node booted, with the stamp its organization put
+  // beside the image, as the boot plugin publishes it
+  // (`boot.Release.v1.state/booted`, `release::Shown`), so a peer whose
+  // organization stamped it vouches for the image. Absent when the node
+  // keeps none, as one installed before stamps were kept.
+  optional bytes shown = 14;
+}
+
+message LogsRequest {
+  optional string program = 1;
+  // How many of the kept lines to send first; 0 sends all of them.
+  uint32 tail = 2;
+  bool follow = 3;
+}
+
+enum Stream {
+  STREAM_STDOUT = 0;
+  STREAM_STDERR = 1;
+}
+
+message LogEntry {
+  string program = 1;
+  // When it was written, in microseconds since the node booted.
+  uint64 time = 2;
+  Stream stream = 3;
+  string text = 4;
+  // For a record of the kernel's log, the facility the kernel gave it: 0
+  // for the kernel's own lines, which no program can write.
+  optional uint32 facility = 5;
+}
+
+message Done {
+  // To an install's ask: what the node has that an install needs, as
+  // `key=value` lines, such as each link it sees (`link=eth4 carrier=1
+  // address=192.168.1.75/24`), so the installer needn't guess.
+  optional string answer = 1;
+  // A published upgrade bundle. A later stage report carries the same ID.
+  optional string transfer = 2;
+}
+
+message Chunk {
+  // The whole image's size, in bytes: on the first chunk only.
+  optional uint64 size = 1;
+  bytes data = 2;
+  // The release the image is part of: its manifest and the release key's
+  // signature over it, on the first chunk only. The node installs only an
+  // image a manifest its release key signed names.
+  optional bytes manifest = 3;
+  optional bytes signature = 4;
+  // On an extension's first chunk: its name. `size` is then its size, and
+  // the bytes that follow are what goes on an extensions partition: its
+  // EROFS image, padded to a 4096-byte block, then its dm-verity hash tree.
+  optional string extension = 5;
+  // On an install's first chunk: the node's identity, its server
+  // certificate and key as the pki partition keeps them; its first config,
+  // as config keeps it in a saved slot, each apply signed; and the disk to
+  // install it on, by a name under /dev/disk/by-id.
+  optional bytes identity = 6;
+  optional bytes config = 7;
+  optional string disk = 8;
+  // On the first chunk: the release key's certificate, in PEM, which the
+  // project's release root issued, beside the manifest; a node whose image
+  // pins the root checks the signature with it. A node from before release
+  // roots leaves it out.
+  optional bytes certificate = 12;
+  // On an install's first chunk: that the person confirmed erasing the
+  // disk, when it already holds a node, one whose keys didn't open.
+  optional bool erase = 9;
+  // On an install's first chunk: how large to make the disk's `state`
+  // partition, in bytes, when not the size its board's file gives.
+  optional uint64 state = 10;
+  // An install's only chunk, before its release is sent: asks whether the
+  // node would take an install to `disk`, with `erase` as given, and
+  // nothing more. The node answers as it would the install's first chunk,
+  // refusing a disk that holds a node unless erasing it was confirmed;
+  // so no byte of a release goes to a node that would refuse it.
+  optional bool ask = 11;
+  // On the first chunk of a stamped release: its stamp and db's signature
+  // over it, which the node keeps beside the slot and shows its peers.
+  optional bytes stamp = 13;
+  optional bytes stamp_signature = 14;
+  // Required at the end of an upgrade, even when there are no extensions.
+  bool complete = 15;
+}

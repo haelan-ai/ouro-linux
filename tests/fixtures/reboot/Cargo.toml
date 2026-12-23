@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "reboot"
+description = "Test program for the second boot: checks the config saved on the first came back, then shuts the machine down."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "reboot"
+test = false
+bench = false
+
+[dependencies]
+store = { path = "../../../src/state/store" }

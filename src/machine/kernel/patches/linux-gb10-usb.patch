@@ -1,0 +1,5834 @@
+usb: the GB10's xHCI controllers
+
+The DGX Spark's USB: the GB10's MediaTek xHCI controllers (USB_XHCI_MTK_V2)
+and what powers them on, the Power Wrap and its SSPM firmware interface
+(MTK_POWER_WRAP, MTK_SSPM_CI). Without these no USB device appears on a
+Spark, keyboards included. One hunk of NVIDIA's, a comment in
+xhci-ring.c, is left out: 7.3.8 already changed the lines around it.
+
+From NVIDIA's kernel for the Spark, NVIDIA/NV-Kernels on GitHub, branch
+26.04_linux-nvidia-7.3-next, as one patch on 7.3.8; its commits:
+
+  495db5a64c6f MEDIATEK: usb: host: xhci-plat: support usb3 bulks stream low power
+  eb4210fff978 MEDIATEK: usb: host: xhci-hub: fix MT89xx SoCs return PORTLI value
+  e08a2ffcd300 soc: mediatek: add SSPM control interface
+  e61865d6197c soc: mediatek: add power_wrap device power control driver
+  548b1b2caeec soc: mediatek: power_wrap: add sysfs debug interface
+  0cca8ff8c72b soc: mediatek: power_wrap: add client power control API
+  058425caf144 soc: mediatek: power_wrap: expose client requests in sysfs
+  909e285c7473 soc: mediatek: power_wrap: enable DVFSRC via SPM SYSRAM flag
+  807a18b3f27a soc: mediatek: power_wrap: request AC_BESTPERF mode during boot
+  9837c2940600 soc: mediatek: power_wrap: release usb4 resources via SSPM
+  e5dd8db09678 usb: typec: ucsi: acpi: disable USB4 via vendor _DSM at probe
+  a9d999c0ba26 usb: xhci-mtk-v2: add ACPI power management support
+  d65f1be7526f usb: xhci: add XHCI_DELAY_BEFORE_CRS quirk for MediaTek v2
+  41c3c83bd772 PCI: harden MediaTek Power Wrap system sleep
+  769731e51297 soc: mediatek: sspm_ci: distinguish "not submitted" from "completion unknown"
+  50c88826a13b usb: xhci-plat: fall back to generic xHCI without Power Wrap device control
+  27db9d9f51b6 usb: xhci-plat: use the ACPI GpioInt as MTK v2 wake IRQ
+
+diff --git a/drivers/pci/Makefile b/drivers/pci/Makefile
+index 41ebc3b9a..c128af99b 100644
+--- a/drivers/pci/Makefile
++++ b/drivers/pci/Makefile
+@@ -12,6 +12,7 @@ obj-$(CONFIG_PCI)		+= pcie/
+ obj-$(CONFIG_PCI)		+= pwrctrl/
+ 
+ ifdef CONFIG_PCI
++obj-$(CONFIG_MTK_POWER_WRAP)	+= pci-mtk-pwrap.o
+ obj-$(CONFIG_PROC_FS)		+= proc.o
+ obj-$(CONFIG_SYSFS)		+= pci-sysfs.o slot.o
+ obj-$(CONFIG_ACPI)		+= pci-acpi.o
+diff --git a/drivers/pci/hotplug/pciehp_core.c b/drivers/pci/hotplug/pciehp_core.c
+index a25fbd995..4d6e9a62d 100644
+--- a/drivers/pci/hotplug/pciehp_core.c
++++ b/drivers/pci/hotplug/pciehp_core.c
+@@ -350,6 +350,39 @@ static int pciehp_runtime_resume(struct pcie_device *dev)
+ }
+ #endif /* PM */
+ 
++/*
++ * A caller which removes config-space access for the complete host may only
++ * do so after pciehp's system-suspend callback and the PM core have quiesced
++ * the IRQ.  A polling controller or Attention Button delayed work can still
++ * access the port independently, so those configurations are not safe.
++ * Use the controller's cached state because the port may already be D3cold.
++ */
++bool pciehp_is_safe_for_poweroff(struct pci_dev *pdev)
++{
++	struct pci_host_bridge *host;
++	struct pcie_device *pcie;
++	struct controller *ctrl;
++	struct device *dev;
++
++	if (!pdev->is_hotplug_bridge)
++		return true;
++	if (!pdev->is_pciehp)
++		return false;
++
++	host = pci_find_host_bridge(pdev->bus);
++	if (!host || (!pcie_ports_native && !host->native_pme))
++		return false;
++
++	dev = pcie_port_find_device(pdev, PCIE_PORT_SERVICE_HP);
++	if (!dev)
++		return false;
++
++	pcie = to_pcie_device(dev);
++	ctrl = get_service_data(pcie);
++
++	return ctrl && !ctrl->poll_thread && !ATTN_BUTTN(ctrl);
++}
++
+ static struct pcie_port_service_driver hpdriver_portdrv = {
+ 	.name		= "pciehp",
+ 	.port_type	= PCIE_ANY_PORT,
+diff --git a/drivers/pci/pci-driver.c b/drivers/pci/pci-driver.c
+index e16aa59dd..049da856e 100644
+--- a/drivers/pci/pci-driver.c
++++ b/drivers/pci/pci-driver.c
+@@ -996,6 +996,8 @@ static int pci_pm_suspend_noirq(struct device *dev)
+ 	if (device_can_wakeup(dev) && !device_may_wakeup(dev))
+ 		dev->power.may_skip_resume = false;
+ 
++	/* Gate only after every PCI configuration-space access is complete. */
++	mtk_pci_pwrap_suspend_noirq(pci_dev);
+ 	return 0;
+ }
+ 
+@@ -1006,6 +1008,9 @@ static int pci_pm_resume_noirq(struct device *dev)
+ 	pci_power_t prev_state = pci_dev->current_state;
+ 	bool skip_bus_pm = pci_dev->skip_bus_pm;
+ 
++	/* Restore host config and MMIO access before the first PCI access. */
++	mtk_pci_pwrap_resume_noirq(pci_dev);
++
+ 	if (dev_pm_skip_resume(dev))
+ 		return 0;
+ 
+diff --git a/drivers/pci/pci-mtk-pwrap.c b/drivers/pci/pci-mtk-pwrap.c
+new file mode 100644
+index 000000000..3496a2095
+--- /dev/null
++++ b/drivers/pci/pci-mtk-pwrap.c
+@@ -0,0 +1,444 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * MediaTek Power Wrap coordination for PCIe system suspend.
++ *
++ * Copyright (c) 2026 MediaTek Inc.
++ */
++
++#include <linux/acpi.h>
++#include <linux/err.h>
++#include <linux/errno.h>
++#include <linux/kernel.h>
++#include <linux/list.h>
++#include <linux/mutex.h>
++#include <linux/pci.h>
++#include <linux/pm_wakeup.h>
++#include <linux/reboot.h>
++#include <linux/slab.h>
++#include <linux/soc/mediatek/mtk-pwrap.h>
++#include <linux/string.h>
++
++#include "pci.h"
++
++struct mtk_pci_pwrap_ctrl {
++	void *dev_ctrl;
++	char *acpi_path;
++	struct pci_bus *root_bus;
++	unsigned int port_count;
++	unsigned int ready_count;
++	enum mtk_pwrap_dev_state dstate;
++	struct list_head list;
++};
++
++struct mtk_pci_pwrap_port {
++	struct pci_dev *pdev;
++	struct mtk_pci_pwrap_ctrl *ctrl;
++	struct list_head list;
++	bool system_ready;
++};
++
++static DEFINE_MUTEX(mtk_pci_pwrap_lock);
++static DEFINE_MUTEX(mtk_pci_pwrap_gate_lock);
++static LIST_HEAD(mtk_pci_pwrap_ctrls);
++static LIST_HEAD(mtk_pci_pwrap_ports);
++
++static bool mtk_pci_pwrap_is_root_port(struct pci_dev *pdev)
++{
++	return pci_is_pcie(pdev) &&
++	       pci_pcie_type(pdev) == PCI_EXP_TYPE_ROOT_PORT;
++}
++
++static bool mtk_pci_pwrap_port_can_gate(struct pci_dev *pdev)
++{
++	/*
++	 * PCI config space remains accessible through D3hot.  Only extend an
++	 * already config-inaccessible D3cold hierarchy to whole-host gating.
++	 */
++	return !pdev->skip_bus_pm && pdev->current_state == PCI_D3cold &&
++	       !device_may_wakeup(&pdev->dev) &&
++	       !device_wakeup_path(&pdev->dev);
++}
++
++/* Called with pci_bus_sem held for reading. */
++static bool mtk_pci_pwrap_bus_can_gate(struct pci_bus *bus)
++{
++	struct pci_dev *pdev;
++
++	list_for_each_entry(pdev, &bus->devices, bus_list) {
++		if (device_may_wakeup(&pdev->dev) ||
++		    device_wakeup_path(&pdev->dev) ||
++		    !pciehp_is_safe_for_poweroff(pdev))
++			return false;
++
++		if (pdev->subordinate &&
++		    !mtk_pci_pwrap_bus_can_gate(pdev->subordinate))
++			return false;
++	}
++
++	return true;
++}
++
++static char *mtk_pci_pwrap_get_host_path(struct pci_dev *pdev,
++					 struct pci_bus **root_bus)
++{
++	struct pci_host_bridge *host;
++	struct acpi_buffer buf = { ACPI_ALLOCATE_BUFFER, NULL };
++	acpi_handle handle;
++	acpi_status status;
++
++	host = pci_find_host_bridge(pdev->bus);
++	if (!host || !host->bus)
++		return ERR_PTR(-ENODEV);
++
++	/*
++	 * A controller driver may access its registers outside the child PCI
++	 * callbacks.  Only firmware-created root buses have no such parent and
++	 * can be safely bracketed here.
++	 */
++	if (host->dev.parent)
++		return ERR_PTR(-EOPNOTSUPP);
++
++	handle = ACPI_HANDLE(&host->dev);
++	if (!handle)
++		return ERR_PTR(-ENODEV);
++
++	status = acpi_get_name(handle, ACPI_FULL_PATHNAME, &buf);
++	if (ACPI_FAILURE(status))
++		return ERR_PTR(-ENODEV);
++
++	*root_bus = host->bus;
++	return buf.pointer;
++}
++
++static struct mtk_pci_pwrap_port *
++mtk_pci_pwrap_find_port_locked(struct pci_dev *pdev)
++{
++	struct mtk_pci_pwrap_port *port;
++
++	list_for_each_entry(port, &mtk_pci_pwrap_ports, list) {
++		if (port->pdev == pdev)
++			return port;
++	}
++
++	return NULL;
++}
++
++static struct mtk_pci_pwrap_ctrl *
++mtk_pci_pwrap_find_ctrl_locked(const char *path)
++{
++	struct mtk_pci_pwrap_ctrl *ctrl;
++
++	list_for_each_entry(ctrl, &mtk_pci_pwrap_ctrls, list) {
++		if (!strcmp(ctrl->acpi_path, path))
++			return ctrl;
++	}
++
++	return NULL;
++}
++
++static void mtk_pci_pwrap_clear_ready_locked(struct mtk_pci_pwrap_ctrl *ctrl)
++{
++	struct mtk_pci_pwrap_port *port;
++
++	list_for_each_entry(port, &mtk_pci_pwrap_ports, list) {
++		if (port->ctrl == ctrl)
++			port->system_ready = false;
++	}
++	ctrl->ready_count = 0;
++}
++
++/*
++ * Power Wrap removes config and MMIO access for the complete host segment.
++ * Every function directly on the root bus must therefore be a tracked Root
++ * Port that has finished its PCI noirq suspend work.
++ */
++static bool
++mtk_pci_pwrap_host_ready_locked(struct mtk_pci_pwrap_ctrl *ctrl)
++{
++	struct mtk_pci_pwrap_port *port;
++	struct pci_dev *child;
++	unsigned int count = 0;
++
++	list_for_each_entry(child, &ctrl->root_bus->devices, bus_list) {
++		port = mtk_pci_pwrap_find_port_locked(child);
++		if (!port || port->ctrl != ctrl || !port->system_ready ||
++		    !mtk_pci_pwrap_port_can_gate(child))
++			return false;
++		count++;
++	}
++
++	return count && count == ctrl->port_count &&
++	       ctrl->ready_count == ctrl->port_count &&
++	       mtk_pci_pwrap_bus_can_gate(ctrl->root_bus);
++}
++
++static void mtk_pci_pwrap_free_ctrl_locked(struct mtk_pci_pwrap_ctrl *ctrl)
++{
++	list_del(&ctrl->list);
++	ACPI_FREE(ctrl->acpi_path);
++	kfree(ctrl);
++}
++
++static void mtk_pci_pwrap_put_ctrl_locked(struct mtk_pci_pwrap_ctrl *ctrl,
++					  struct device *dev)
++{
++	int ret;
++
++	if (--ctrl->port_count)
++		return;
++
++	ret = mtk_pwrap_dev_remove(ctrl->dev_ctrl);
++	if (ret)
++		dev_warn(dev, "pwrap remove failed: %d\n", ret);
++
++	mtk_pci_pwrap_free_ctrl_locked(ctrl);
++}
++
++static void mtk_pci_pwrap_release_port(void *data)
++{
++	struct mtk_pci_pwrap_port *port = data;
++	struct mtk_pci_pwrap_ctrl *ctrl = port->ctrl;
++
++	mutex_lock(&mtk_pci_pwrap_lock);
++	if (port->system_ready && ctrl->ready_count)
++		ctrl->ready_count--;
++	list_del(&port->list);
++	mtk_pci_pwrap_put_ctrl_locked(ctrl, &port->pdev->dev);
++	mutex_unlock(&mtk_pci_pwrap_lock);
++}
++
++void mtk_pci_pwrap_init(struct pci_dev *pdev)
++{
++	struct mtk_pci_pwrap_ctrl *ctrl;
++	struct mtk_pci_pwrap_port *port;
++	struct pci_bus *root_bus;
++	char *path;
++	int ret;
++
++	if (!mtk_pci_pwrap_is_root_port(pdev))
++		return;
++
++	path = mtk_pci_pwrap_get_host_path(pdev, &root_bus);
++	if (IS_ERR(path)) {
++		dev_dbg(&pdev->dev, "unsupported pwrap host: %ld\n",
++			PTR_ERR(path));
++		return;
++	}
++
++	port = devm_kzalloc(&pdev->dev, sizeof(*port), GFP_KERNEL);
++	if (!port)
++		goto out_free_path;
++
++	mutex_lock(&mtk_pci_pwrap_lock);
++	if (mtk_pci_pwrap_find_port_locked(pdev))
++		goto out_unlock;
++
++	ctrl = mtk_pci_pwrap_find_ctrl_locked(path);
++	if (ctrl && ctrl->root_bus != root_bus) {
++		dev_warn(&pdev->dev, "pwrap path %s belongs to another host\n",
++			 path);
++		goto out_unlock;
++	}
++
++	if (!ctrl) {
++		ctrl = kzalloc_obj(*ctrl);
++		if (!ctrl)
++			goto out_unlock;
++
++		ctrl->acpi_path = path;
++		path = NULL;
++		ctrl->root_bus = root_bus;
++		ctrl->dev_ctrl = mtk_pwrap_dev_probe(ctrl->acpi_path);
++		if (!mtk_pwrap_dev_supports_state_control(ctrl->dev_ctrl)) {
++			dev_dbg(&pdev->dev, "no pwrap state control for %s\n",
++				ctrl->acpi_path);
++			ACPI_FREE(ctrl->acpi_path);
++			kfree(ctrl);
++			goto out_unlock;
++		}
++
++		ctrl->dstate = DEV_STA_D0;
++		list_add(&ctrl->list, &mtk_pci_pwrap_ctrls);
++	}
++
++	port->pdev = pdev;
++	port->ctrl = ctrl;
++	list_add(&port->list, &mtk_pci_pwrap_ports);
++	ctrl->port_count++;
++
++	ret = devm_add_action(&pdev->dev, mtk_pci_pwrap_release_port, port);
++	if (ret) {
++		list_del(&port->list);
++		mtk_pci_pwrap_put_ctrl_locked(ctrl, &pdev->dev);
++		dev_warn(&pdev->dev,
++			 "pwrap cleanup registration failed: %d\n", ret);
++	}
++
++out_unlock:
++	mutex_unlock(&mtk_pci_pwrap_lock);
++out_free_path:
++	ACPI_FREE(path);
++}
++
++bool mtk_pci_pwrap_is_managed(struct pci_dev *pdev)
++{
++	bool managed;
++
++	if (!mtk_pci_pwrap_is_root_port(pdev))
++		return false;
++
++	mutex_lock(&mtk_pci_pwrap_lock);
++	managed = !!mtk_pci_pwrap_find_port_locked(pdev);
++	mutex_unlock(&mtk_pci_pwrap_lock);
++
++	return managed;
++}
++
++static void __noreturn mtk_pci_pwrap_fail_stop(void)
++{
++	/*
++	 * Do not return to PCI when host accessibility is unknown.  Avoid the
++	 * panic and restart paths because their dump, notifier, and reset
++	 * handlers may touch a device below the host.  MTK_POWER_WRAP is arm64
++	 * only, where machine_halt() disables local IRQs and stops other CPUs.
++	 */
++	machine_halt();
++	for (;;)
++		cpu_relax();
++}
++
++void mtk_pci_pwrap_suspend_noirq(struct pci_dev *pdev)
++{
++	struct mtk_pci_pwrap_ctrl *ctrl;
++	struct mtk_pci_pwrap_port *port;
++	bool fatal = false;
++	int ret;
++
++	if (!mtk_pci_pwrap_is_root_port(pdev))
++		return;
++
++	if (!mtk_pci_pwrap_port_can_gate(pdev))
++		return;
++
++	mutex_lock(&mtk_pci_pwrap_lock);
++	port = mtk_pci_pwrap_find_port_locked(pdev);
++	if (!port || port->system_ready)
++		goto out_ready;
++
++	ctrl = port->ctrl;
++	if (ctrl->dstate != DEV_STA_D0)
++		goto out_ready;
++
++	port->system_ready = true;
++	ctrl->ready_count++;
++	if (ctrl->ready_count != ctrl->port_count)
++		goto out_ready;
++	mutex_unlock(&mtk_pci_pwrap_lock);
++
++	/*
++	 * PCI devices suspend asynchronously.  Only the final ready port may
++	 * compete for the topology locks.  Serialize final ports from different
++	 * hosts so one Power Wrap operation cannot make another host miss its
++	 * only gating opportunity on the global rescan lock.
++	 *
++	 * Contention with a real topology operation means the host is not stable
++	 * enough to remove ECAM.  Clear the ready set and leave it in D0.
++	 */
++	mutex_lock(&mtk_pci_pwrap_gate_lock);
++	if (!mutex_trylock(&pci_rescan_remove_lock))
++		goto clear_ready_gate;
++	if (!down_read_trylock(&pci_bus_sem))
++		goto clear_ready_rescan;
++
++	mutex_lock(&mtk_pci_pwrap_lock);
++	port = mtk_pci_pwrap_find_port_locked(pdev);
++	if (!port || !port->system_ready)
++		goto out_unlock;
++
++	ctrl = port->ctrl;
++	if (ctrl->dstate != DEV_STA_D0) {
++		mtk_pci_pwrap_clear_ready_locked(ctrl);
++		goto out_unlock;
++	}
++
++	if (!mtk_pci_pwrap_host_ready_locked(ctrl)) {
++		mtk_pci_pwrap_clear_ready_locked(ctrl);
++		goto out_unlock;
++	}
++
++	ret = mtk_pwrap_dev_suspend(ctrl->dev_ctrl, true);
++	if (ret == -ETIMEDOUT) {
++		/*
++		 * The command may have completed after the transport timed out, so
++		 * neither PM unwind nor a later uncorrelated D0 acknowledgment can
++		 * prove the host accessible.  Fail-stop after dropping PCI topology
++		 * locks, without logging through a possibly inaccessible device.
++		 */
++		ctrl->dstate = DEV_STA_UNKNOWN;
++		fatal = true;
++	} else if (ret) {
++		dev_warn(&pdev->dev, "pwrap D3 failed: %d\n", ret);
++		/* The host stayed in D0; keep PM unwind callbacks balanced. */
++		mtk_pci_pwrap_clear_ready_locked(ctrl);
++	} else {
++		ctrl->dstate = DEV_STA_D3;
++	}
++
++out_unlock:
++	mutex_unlock(&mtk_pci_pwrap_lock);
++	up_read(&pci_bus_sem);
++	mutex_unlock(&pci_rescan_remove_lock);
++	if (fatal)
++		mtk_pci_pwrap_fail_stop();
++	mutex_unlock(&mtk_pci_pwrap_gate_lock);
++	return;
++
++clear_ready_rescan:
++	mutex_unlock(&pci_rescan_remove_lock);
++clear_ready_gate:
++	mutex_unlock(&mtk_pci_pwrap_gate_lock);
++	mutex_lock(&mtk_pci_pwrap_lock);
++	port = mtk_pci_pwrap_find_port_locked(pdev);
++	if (port && port->system_ready)
++		mtk_pci_pwrap_clear_ready_locked(port->ctrl);
++out_ready:
++	mutex_unlock(&mtk_pci_pwrap_lock);
++}
++
++void mtk_pci_pwrap_resume_noirq(struct pci_dev *pdev)
++{
++	struct mtk_pci_pwrap_ctrl *ctrl;
++	struct mtk_pci_pwrap_port *port;
++	int ret = 0;
++
++	if (!mtk_pci_pwrap_is_root_port(pdev))
++		return;
++
++	mutex_lock(&mtk_pci_pwrap_lock);
++	port = mtk_pci_pwrap_find_port_locked(pdev);
++	if (!port)
++		goto out_unlock;
++
++	ctrl = port->ctrl;
++	if (ctrl->dstate == DEV_STA_UNKNOWN) {
++		ret = -EIO;
++		goto out_unlock;
++	}
++
++	if (ctrl->dstate != DEV_STA_D0) {
++		ret = mtk_pwrap_dev_resume(ctrl->dev_ctrl, true);
++		if (ret) {
++			/* Prevent an asynchronous sibling from retrying D0. */
++			ctrl->dstate = DEV_STA_UNKNOWN;
++			goto out_unlock;
++		}
++		ctrl->dstate = DEV_STA_D0;
++	}
++
++	mtk_pci_pwrap_clear_ready_locked(ctrl);
++
++out_unlock:
++	mutex_unlock(&mtk_pci_pwrap_lock);
++	if (ret)
++		mtk_pci_pwrap_fail_stop();
++}
+diff --git a/drivers/pci/pci.h b/drivers/pci/pci.h
+index 0ede46012..05d9fbd1b 100644
+--- a/drivers/pci/pci.h
++++ b/drivers/pci/pci.h
+@@ -270,6 +270,31 @@ int pci_finish_runtime_suspend(struct pci_dev *dev);
+ void pcie_clear_device_status(struct pci_dev *dev);
+ void pcie_clear_root_pme_status(struct pci_dev *dev);
+ bool pci_check_pme_status(struct pci_dev *dev);
++#ifdef CONFIG_HOTPLUG_PCI_PCIE
++bool pciehp_is_safe_for_poweroff(struct pci_dev *dev);
++#else
++static inline bool pciehp_is_safe_for_poweroff(struct pci_dev *dev)
++{
++	return !dev->is_hotplug_bridge;
++}
++#endif
++#ifdef CONFIG_MTK_POWER_WRAP
++void mtk_pci_pwrap_init(struct pci_dev *dev);
++bool mtk_pci_pwrap_is_managed(struct pci_dev *dev);
++void mtk_pci_pwrap_suspend_noirq(struct pci_dev *dev);
++void mtk_pci_pwrap_resume_noirq(struct pci_dev *dev);
++#else
++static inline void mtk_pci_pwrap_init(struct pci_dev *dev) { }
++
++static inline bool mtk_pci_pwrap_is_managed(struct pci_dev *dev)
++{
++	return false;
++}
++
++static inline void mtk_pci_pwrap_suspend_noirq(struct pci_dev *dev) { }
++
++static inline void mtk_pci_pwrap_resume_noirq(struct pci_dev *dev) { }
++#endif
+ void pci_pme_wakeup_bus(struct pci_bus *bus);
+ void pci_pme_restore(struct pci_dev *dev);
+ bool pci_dev_need_resume(struct pci_dev *dev);
+diff --git a/drivers/pci/pcie/pme.c b/drivers/pci/pcie/pme.c
+index 4996cc478..11b10f8ed 100644
+--- a/drivers/pci/pcie/pme.c
++++ b/drivers/pci/pcie/pme.c
+@@ -274,6 +274,11 @@ static irqreturn_t pcie_pme_irq(int irq, void *context)
+ 	data = get_service_data((struct pcie_device *)context);
+ 
+ 	spin_lock_irqsave(&data->lock, flags);
++	if (data->noirq) {
++		spin_unlock_irqrestore(&data->lock, flags);
++		return IRQ_NONE;
++	}
++
+ 	pcie_capability_read_dword(port, PCI_EXP_RTSTA, &rtsta);
+ 
+ 	if (PCI_POSSIBLE_ERROR(rtsta) || !(rtsta & PCI_EXP_RTSTA_PME)) {
+@@ -412,6 +417,7 @@ static int pcie_pme_suspend(struct pcie_device *srv)
+ 	pcie_pme_disable_interrupt(port, data);
+ 
+ 	synchronize_irq(srv->irq);
++	cancel_work_sync(&data->work);
+ 
+ 	return 0;
+ }
+diff --git a/drivers/pci/pcie/portdrv.c b/drivers/pci/pcie/portdrv.c
+index 32fc623dd..8c3d7aa58 100644
+--- a/drivers/pci/pcie/portdrv.c
++++ b/drivers/pci/pcie/portdrv.c
+@@ -338,6 +338,8 @@ static int pcie_port_device_register(struct pci_dev *dev)
+ 	if (status)
+ 		return status;
+ 
++	mtk_pci_pwrap_init(dev);
++
+ 	/* Get and check PCI Express port services */
+ 	capabilities = get_port_device_capability(dev);
+ 	if (!capabilities)
+@@ -686,6 +688,7 @@ static int pcie_portdrv_probe(struct pci_dev *dev,
+ 					const struct pci_device_id *id)
+ {
+ 	int type = pci_pcie_type(dev);
++	u32 pm_flags = DPM_FLAG_NO_DIRECT_COMPLETE;
+ 	int status;
+ 
+ 	if (!pci_is_pcie(dev) ||
+@@ -704,8 +707,11 @@ static int pcie_portdrv_probe(struct pci_dev *dev,
+ 
+ 	pci_save_state(dev);
+ 
+-	dev_pm_set_driver_flags(&dev->dev, DPM_FLAG_NO_DIRECT_COMPLETE |
+-					   DPM_FLAG_SMART_SUSPEND);
++	/* Managed ports must run their PCIe service suspend callbacks. */
++	if (!mtk_pci_pwrap_is_managed(dev))
++		pm_flags |= DPM_FLAG_SMART_SUSPEND;
++
++	dev_pm_set_driver_flags(&dev->dev, pm_flags);
+ 
+ 	if (pci_bridge_d3_possible(dev)) {
+ 		/*
+diff --git a/drivers/soc/mediatek/Kconfig b/drivers/soc/mediatek/Kconfig
+index d7293977f..b20141abb 100644
+--- a/drivers/soc/mediatek/Kconfig
++++ b/drivers/soc/mediatek/Kconfig
+@@ -89,4 +89,22 @@ config MTK_SOCINFO
+ 	  information about the SoC to the userspace including the
+ 	  manufacturer name, marketing name and soc name.
+ 
++config MTK_SSPM_CI
++	bool "MediaTek SSPM control interface"
++	depends on ACPI && ARM64
++	help
++	  Say yes here to enable the MediaTek SSPM control interface used
++	  by platform firmware communication helpers.
++
++	  If unsure, say N.
++config MTK_POWER_WRAP
++	bool "MediaTek Power Wrap ACPI device-control support"
++	depends on ACPI && ARM64
++	depends on MTK_SSPM_CI
++	help
++	  Say yes here to enable MediaTek Power Wrap support for ACPI based
++	  device power-control flows.
++
++	  If unsure, say N.
++
+ endmenu
+diff --git a/drivers/soc/mediatek/Makefile b/drivers/soc/mediatek/Makefile
+index 0665573e3..91d8b58d9 100644
+--- a/drivers/soc/mediatek/Makefile
++++ b/drivers/soc/mediatek/Makefile
+@@ -9,3 +9,5 @@ obj-$(CONFIG_MTK_MMSYS) += mtk-mmsys.o
+ obj-$(CONFIG_MTK_MMSYS) += mtk-mutex.o
+ obj-$(CONFIG_MTK_SVS) += mtk-svs.o
+ obj-$(CONFIG_MTK_SOCINFO) += mtk-socinfo.o
++obj-$(CONFIG_MTK_SSPM_CI)	+= sspm_ci/
++obj-$(CONFIG_MTK_POWER_WRAP)	+= power_wrap/
+diff --git a/drivers/soc/mediatek/power_wrap/Makefile b/drivers/soc/mediatek/power_wrap/Makefile
+new file mode 100644
+index 000000000..0765daf22
+--- /dev/null
++++ b/drivers/soc/mediatek/power_wrap/Makefile
+@@ -0,0 +1,10 @@
++# SPDX-License-Identifier: GPL-2.0
++
++# Composite name power_wrap_drv avoids colliding with the source file power_wrap.o
++obj-y += power_wrap_drv.o
++power_wrap_drv-y += power_wrap.o
++power_wrap_drv-y += power_wrap_sysfs.o
++power_wrap_drv-y += acpiutil.o
++
++ccflags-y += -Wall
++ccflags-y += -I$(src)/inc
+diff --git a/drivers/soc/mediatek/power_wrap/acpiutil.c b/drivers/soc/mediatek/power_wrap/acpiutil.c
+new file mode 100644
+index 000000000..bcfdd8967
+--- /dev/null
++++ b/drivers/soc/mediatek/power_wrap/acpiutil.c
+@@ -0,0 +1,429 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Copyright (c) 2026 MediaTek Inc.
++ *
++ * acpiutil.c - ACPI utility functions for power_wrap driver
++ *
++ * This module builds the device-control (DPM) table from the PEPD
++ * device's ACPI _DSM method (UUID 64B66B51), including the per-device
++ * SCMI dev_id fetched via GDSC().
++ */
++
++#include <linux/acpi.h>
++#include <linux/device.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++
++#include "power_wrap.h"
++
++/* ACPI NameSeg is always exactly 4 characters, trailing-padded with '_' */
++#define PWRAP_ACPI_NAMESEG_LEN  4
++
++/* ============================================================
++ * DPM UUID (64B66B51) - Device-control config from ACPI
++ * ============================================================
++ *
++ * Builds the device-control table at probe by parsing the DPMT package
++ * returned by UUID 64B66B51 function 1 (Case 1 in Cpu.asl).
++ *
++ * Note: the DPMT package does NOT carry the per-device SCMI dev_id; that
++ * lives in a separate ASL method, GDSC(path), which writes the global
++ * SRTP package. So for CTRL_BY_SCMI devices we make a second ACPI call to
++ * GDSC() to obtain dev_id.
++ */
++
++/* GDSC return package (SRTP) layout - see Cpu.asl Name(SRTP, ...) */
++enum pwrap_gdsc_srtp_idx {
++	GDSC_SRTP_FEAT_ID = 0,	/* SCMI feature id (0x0D; 0xFFFFFFFF = unsupported) */
++	GDSC_SRTP_DEV_ID,	/* SCMI device id (the per-device value we need) */
++	GDSC_SRTP_PREPARE,	/* Package(4): prepare action payloads */
++	GDSC_SRTP_DSTATE,	/* Package(4): d-state action payloads */
++	GDSC_SRTP_FSTATE,	/* Package(4): f-state action payloads */
++	GDSC_SRTP_REQ,		/* Package(4): request action payloads */
++	GDSC_SRTP_ABANDON,	/* Package(4): abandon action payloads */
++	GDSC_SRTP_COUNT,
++};
++
++#define GDSC_FEAT_ID_UNSUPPORTED	0xFFFFFFFFU
++
++/*
++ * pwrap_acpi_normalize_path() - Pad ACPI NameSegs to 4 chars with '_'
++ *
++ * ACPI NameSegs are fixed at 4 bytes; names shorter than 4 chars are
++ * trailing-padded with '_' (ACPI spec 19.2.2 / 5.3). The kernel's
++ * acpi_get_name(ACPI_FULL_PATHNAME) - used to key device lookups - emits
++ * the padded form ("\_SB_.PCI0.RP0_"), but the _DSM string literals are
++ * written unpadded ("\_SB.PCI0.RP0"). Normalizing makes the two agree.
++ *
++ * Leading root '\' and parent '^' prefix chars are copied verbatim; each
++ * '.'-separated NameSeg is then padded to 4 chars.
++ */
++int pwrap_acpi_normalize_path(const char *in, char *out, size_t out_sz)
++{
++	size_t o = 0;
++	const char *p = in;
++
++	if (!in || !out || out_sz == 0)
++		return -EINVAL;
++
++	/* Copy leading root/parent prefix ('\' and any '^') verbatim. */
++	while (*p == '\\' || *p == '^') {
++		if (o + 1 >= out_sz)
++			return -ENOSPC;
++		out[o++] = *p++;
++	}
++
++	/* Process each '.'-separated NameSeg, padding short ones to 4. */
++	while (*p) {
++		size_t seg_len = strcspn(p, ".");
++		size_t pad = (seg_len < PWRAP_ACPI_NAMESEG_LEN) ?
++			     (PWRAP_ACPI_NAMESEG_LEN - seg_len) : 0;
++
++		if (o + seg_len + pad + 1 >= out_sz)
++			return -ENOSPC;
++
++		memcpy(&out[o], p, seg_len);
++		o += seg_len;
++		while (pad--)
++			out[o++] = '_';
++
++		p += seg_len;
++		if (*p == '.') {
++			out[o++] = '.';
++			p++;
++		}
++	}
++
++	out[o] = '\0';
++	return 0;
++}
++
++/*
++ * pwrap_acpi_fetch_scmi_dev_id() - Get per-device SCMI dev_id via GDSC()
++ * @dev:        PEPD ACPI device
++ * @raw_path:   UNPADDED device path as it appears in the _DSM literal
++ *              (GDSC's ASL ElseIf compares against unpadded names)
++ * @dev_id_out: receives the SCMI device id on success
++ *
++ * Evaluates \_SB.PEPD.GDSC(raw_path), which returns the SRTP package
++ * {feat_id, dev_id, <5 action payload packages>}. We only consume dev_id;
++ * feat_id and the action IDs are invariant and supplied by SCMI_CONFIG_INIT().
++ *
++ * Return: 0 on success, -ENODEV if the firmware reports the path as
++ * unsupported (feat_id == 0xFFFFFFFF), negative errno otherwise.
++ */
++static int pwrap_acpi_fetch_scmi_dev_id(struct device *dev,
++					const char *raw_path, u32 *dev_id_out)
++{
++	acpi_handle handle = ACPI_HANDLE(dev);
++	struct acpi_object_list args;
++	union acpi_object arg, *pkg, *feat, *devid;
++	struct acpi_buffer out = { ACPI_ALLOCATE_BUFFER, NULL };
++	acpi_status status;
++	int ret = 0;
++
++	arg.type = ACPI_TYPE_STRING;
++	arg.string.pointer = (char *)raw_path;
++	arg.string.length = strlen(raw_path);
++	args.count = 1;
++	args.pointer = &arg;
++
++	status = acpi_evaluate_object(handle, "GDSC", &args, &out);
++	if (ACPI_FAILURE(status)) {
++		dev_warn(dev, "GDSC(%s) evaluation failed: %s\n",
++			 raw_path, acpi_format_exception(status));
++		return -EIO;
++	}
++
++	pkg = out.pointer;
++	if (!pkg || pkg->type != ACPI_TYPE_PACKAGE ||
++		pkg->package.count < GDSC_SRTP_COUNT) {
++		dev_warn(dev, "GDSC(%s): unexpected return (type/count)\n",
++			 raw_path);
++		ret = -EINVAL;
++		goto out_free;
++	}
++
++	feat = &pkg->package.elements[GDSC_SRTP_FEAT_ID];
++	devid = &pkg->package.elements[GDSC_SRTP_DEV_ID];
++	if (feat->type != ACPI_TYPE_INTEGER ||
++		devid->type != ACPI_TYPE_INTEGER) {
++		dev_warn(dev, "GDSC(%s): feat_id/dev_id not integers\n",
++			 raw_path);
++		ret = -EINVAL;
++		goto out_free;
++	}
++
++	if ((u32)feat->integer.value == GDSC_FEAT_ID_UNSUPPORTED) {
++		dev_warn(dev, "GDSC(%s): firmware reports path unsupported\n",
++			 raw_path);
++		ret = -ENODEV;
++		goto out_free;
++	}
++
++	*dev_id_out = (u32)devid->integer.value;
++
++out_free:
++	ACPI_FREE(out.pointer);
++	return ret;
++}
++
++/*
++ * pwrap_parse_constraints() - Flatten the constraints sub-package
++ *
++ * ASL forms (Cpu.asl Case 1):
++ *   Package(0x3){enable, device_state, comp_count}
++ *   Package(0x4){enable, device_state, comp_count, Package(){comp_states...}}
++ *
++ * Maps onto pwrap_idle_constraints.values[] = {enable, device_state,
++ * comp_count, comp_states[0..comp_count-1]}.
++ */
++static void pwrap_parse_constraints(struct device *dev,
++					union acpi_object *pkg,
++					struct pwrap_idle_constraints *c)
++{
++	u32 i, n;
++
++	memset(c, 0, sizeof(*c));
++
++	if (!pkg || pkg->type != ACPI_TYPE_PACKAGE)
++		return;
++
++	n = pkg->package.count;
++	if (n > PWRAP_IDLE_CONSTRAINT_SCALARS &&
++		pkg->package.elements[PWRAP_IDLE_CONSTRAINT_SCALARS].type == ACPI_TYPE_PACKAGE) {
++		/* 4-element form: scalars + nested comp_states package */
++		union acpi_object *comp =
++			&pkg->package.elements[PWRAP_IDLE_CONSTRAINT_SCALARS];
++		u32 j;
++
++		for (i = 0; i < PWRAP_IDLE_CONSTRAINT_SCALARS; i++) {
++			union acpi_object *e = &pkg->package.elements[i];
++
++			if (e->type == ACPI_TYPE_INTEGER)
++				c->values[i] = e->integer.value;
++		}
++		for (j = 0; j < comp->package.count &&
++			 (PWRAP_IDLE_CONSTRAINT_SCALARS + j) <
++			 (PWRAP_MAX_COMP_NUM + PWRAP_IDLE_CONSTRAINT_SCALARS); j++) {
++			union acpi_object *e = &comp->package.elements[j];
++
++			if (e->type == ACPI_TYPE_INTEGER)
++				c->values[PWRAP_IDLE_CONSTRAINT_SCALARS + j] =
++					e->integer.value;
++		}
++	} else {
++		/* Flat form: copy each integer scalar in order */
++		for (i = 0; i < n &&
++			 i < (PWRAP_MAX_COMP_NUM + PWRAP_IDLE_CONSTRAINT_SCALARS); i++) {
++			union acpi_object *e = &pkg->package.elements[i];
++
++			if (e->type == ACPI_TYPE_INTEGER)
++				c->values[i] = e->integer.value;
++		}
++	}
++
++	/* Clamp comp_count to the number of entries actually written into
++	 * comp_states[]. Firmware may report a larger value than PWRAP_MAX_COMP_NUM
++	 * but the parse loops above cap writes at that limit. Without this clamp,
++	 * consumers iterating comp_states[] up to comp_count would read beyond the
++	 * array bounds into adjacent struct fields.
++	 */
++	if (c->comp_count > PWRAP_MAX_COMP_NUM)
++		c->comp_count = PWRAP_MAX_COMP_NUM;
++}
++
++/*
++ * pwrap_parse_dev_package() - Parse one DPMT device package into a config
++ *
++ * Package layout (DPM_DEV_* enum): {path, type, constraints, control_type}.
++ * On success @cfg->device_path / @cfg->device_type are kstrdup'd (freed by
++ * pwrap_acpi_dpm_config_free()).
++ */
++static int pwrap_parse_dev_package(struct device *dev,
++				   union acpi_object *pkg,
++				   struct pwrap_dev_config *cfg)
++{
++	union acpi_object *path_obj, *type_obj, *ctrl_obj;
++	char norm_path[PWRAP_DEV_PATH_MAX];
++	const char *raw_path;
++	u64 control_type;
++	int ret;
++
++	if (pkg->type != ACPI_TYPE_PACKAGE ||
++		pkg->package.count < DPM_DEV_PKG_COUNT) {
++		dev_warn(dev, "DPMT device package: bad type/count\n");
++		return -EINVAL;
++	}
++
++	path_obj = &pkg->package.elements[DPM_DEV_PATH];
++	type_obj = &pkg->package.elements[DPM_DEV_TYPE];
++	ctrl_obj = &pkg->package.elements[DPM_DEV_CONTROL_TYPE];
++
++	if (path_obj->type != ACPI_TYPE_STRING || !path_obj->string.pointer ||
++		ctrl_obj->type != ACPI_TYPE_INTEGER) {
++		dev_warn(dev, "DPMT device package: bad path/control_type\n");
++		return -EINVAL;
++	}
++	raw_path = path_obj->string.pointer;
++
++	/* Normalize the (unpadded) _DSM path into the padded lookup key. */
++	ret = pwrap_acpi_normalize_path(raw_path, norm_path, sizeof(norm_path));
++	if (ret) {
++		dev_warn(dev, "DPMT: cannot normalize path \"%s\": %d\n",
++			 raw_path, ret);
++		return ret;
++	}
++
++	cfg->device_path = kstrdup(norm_path, GFP_KERNEL);
++	if (!cfg->device_path)
++		return -ENOMEM;
++
++	if (type_obj->type == ACPI_TYPE_STRING && type_obj->string.pointer) {
++		cfg->device_type = kstrdup(type_obj->string.pointer, GFP_KERNEL);
++		if (!cfg->device_type) {
++			kfree(cfg->device_path);
++			cfg->device_path = NULL;
++			return -ENOMEM;
++		}
++	}
++
++	pwrap_parse_constraints(dev, &pkg->package.elements[DPM_DEV_CONSTRAINTS],
++				&cfg->constraints);
++
++	control_type = ctrl_obj->integer.value;
++	switch (control_type) {
++	case CTRL_NONE:
++		cfg->control_type = CTRL_NONE;
++		break;
++	case CTRL_BY_PWRAP:
++		cfg->control_type = CTRL_BY_PWRAP;
++		break;
++	case CTRL_BY_SCMI:
++		cfg->control_type = CTRL_BY_SCMI;
++		break;
++	default:
++		dev_warn(dev, "DPMT: \"%s\" unknown control_type %llu -> NONE\n",
++			 norm_path, control_type);
++		cfg->control_type = CTRL_NONE;
++		break;
++	}
++
++	/*
++	 * SCMI devices need the per-device dev_id, which is not in the DPMT.
++	 * Seed the invariant SCMI payload (feat_id + action IDs) the same way
++	 * the static table does, then fetch dev_id from GDSC() using the RAW
++	 * (unpadded) path the ASL compares against.
++	 */
++	if (cfg->control_type == CTRL_BY_SCMI) {
++		struct pwrap_scmi_config seed = SCMI_CONFIG_INIT(0);
++		u32 dev_id = 0;
++
++		cfg->scmi_config = seed;
++
++		ret = pwrap_acpi_fetch_scmi_dev_id(dev, raw_path, &dev_id);
++		if (ret) {
++			dev_warn(dev, "DPMT: \"%s\" SCMI but no dev_id (%d); "
++				 "demoting to CTRL_NONE\n", norm_path, ret);
++			cfg->control_type = CTRL_NONE;
++		} else {
++			cfg->scmi_config.dev_id = dev_id;
++			dev_info(dev, "DPMT: \"%s\" SCMI dev_id=0x%x\n",
++				 norm_path, dev_id);
++		}
++	}
++
++	return 0;
++}
++
++int pwrap_acpi_fetch_dpm_config(struct device *dev,
++				struct pwrap_dev_ctrl *ctrl)
++{
++	acpi_handle handle = ACPI_HANDLE(dev);
++	union acpi_object *obj, *rev_obj, *cnt_obj;
++	u64 count;
++	u32 i;
++	int ret = 0;
++
++	if (!dev || !ctrl)
++		return -EINVAL;
++
++	obj = acpi_evaluate_dsm(handle, &pwrap_dsm_dpm_uuid,
++				DSM_DPM_REV_0, DSM_DPM_GET_DEV_CTRL_INFO, NULL);
++	if (!obj) {
++		dev_err(dev, "Failed to evaluate DPM _DSM func %d\n",
++			DSM_DPM_GET_DEV_CTRL_INFO);
++		return -EINVAL;
++	}
++
++	if (obj->type != ACPI_TYPE_PACKAGE ||
++		obj->package.count <= DSM_DPM_DPMT_DCFG) {
++		dev_err(dev, "DPMT: expected package with devices, got type %d count %d\n",
++			obj->type, obj->type == ACPI_TYPE_PACKAGE ?
++			obj->package.count : -1);
++		ret = -EINVAL;
++		goto out_free;
++	}
++
++	rev_obj = &obj->package.elements[DSM_DPM_DPMT_REV];
++	cnt_obj = &obj->package.elements[DSM_DPM_DPMT_COUNT];
++	if (rev_obj->type != ACPI_TYPE_INTEGER ||
++		cnt_obj->type != ACPI_TYPE_INTEGER) {
++		dev_err(dev, "DPMT: revision/count not integers\n");
++		ret = -EINVAL;
++		goto out_free;
++	}
++
++	count = cnt_obj->integer.value;
++	if (count != obj->package.count - DSM_DPM_DPMT_DCFG) {
++		dev_err(dev, "DPMT: count %llu != package devices %u\n",
++			count, obj->package.count - DSM_DPM_DPMT_DCFG);
++		ret = -EINVAL;
++		goto out_free;
++	}
++
++	ctrl->configs = kcalloc(count, sizeof(*ctrl->configs), GFP_KERNEL);
++	if (!ctrl->configs) {
++		ret = -ENOMEM;
++		goto out_free;
++	}
++	ctrl->revision = rev_obj->integer.value;
++	ctrl->count = count;
++
++	dev_info(dev, "DPM config from ACPI: revision=%llu, %llu devices\n",
++		 ctrl->revision, count);
++
++	for (i = 0; i < count; i++) {
++		union acpi_object *pkg =
++			&obj->package.elements[DSM_DPM_DPMT_DCFG + i];
++
++		ret = pwrap_parse_dev_package(dev, pkg, &ctrl->configs[i]);
++		if (ret) {
++			dev_err(dev, "DPMT: failed to parse device %u: %d\n",
++				i, ret);
++			pwrap_acpi_dpm_config_free(ctrl);
++			goto out_free;
++		}
++	}
++
++out_free:
++	ACPI_FREE(obj);
++	return ret;
++}
++
++void pwrap_acpi_dpm_config_free(struct pwrap_dev_ctrl *ctrl)
++{
++	u64 i;
++
++	if (!ctrl || !ctrl->configs)
++		return;
++
++	for (i = 0; i < ctrl->count; i++) {
++		kfree(ctrl->configs[i].device_path);
++		kfree(ctrl->configs[i].device_type);
++	}
++	kfree(ctrl->configs);
++	ctrl->configs = NULL;
++	ctrl->count = 0;
++	ctrl->revision = 0;
++}
+diff --git a/drivers/soc/mediatek/power_wrap/inc/power_wrap.h b/drivers/soc/mediatek/power_wrap/inc/power_wrap.h
+new file mode 100644
+index 000000000..a2b64a4c7
+--- /dev/null
++++ b/drivers/soc/mediatek/power_wrap/inc/power_wrap.h
+@@ -0,0 +1,156 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Copyright (c) 2026 MediaTek Inc.
++ */
++#ifndef __MTK_PWRAP_H__
++#define __MTK_PWRAP_H__
++
++#include <linux/acpi.h>
++#include <linux/platform_device.h>
++
++#include "pwrap_scmi.h"
++#include <linux/soc/mediatek/mtk-pwrap.h>
++
++#define PWRAP_MAX_COMP_NUM 20
++/* Number of scalar constraint fields before the comp_states array */
++#define PWRAP_IDLE_CONSTRAINT_SCALARS  3
++
++/*
++ * Max length of a normalized ACPI device path string.
++ * The longest path on MT8901 is "\_SB_.PCI2.RP0_.NVM_" (20 chars);
++ * 64 leaves ample headroom for deeper hierarchies.
++ */
++#define PWRAP_DEV_PATH_MAX 64
++
++extern const guid_t pwrap_dsm_dpm_uuid;
++
++enum pwrap_control_type {
++	CTRL_NONE     = 0,
++	CTRL_BY_PWRAP = 1,
++	CTRL_BY_SCMI  = 2,
++};
++
++enum pwrap_dsm_dpm_func_rev {
++	DSM_DPM_REV_0 = 0,
++};
++
++enum pwrap_dsm_dpm_func_idx {
++	DSM_DPM_GET_SUPPORT_FUNC = 0,
++	DSM_DPM_GET_DEV_CTRL_INFO,
++};
++
++enum pwrap_dsm_dpm_dpmt_idx {
++	DSM_DPM_DPMT_REV = 0,
++	DSM_DPM_DPMT_COUNT,
++	DSM_DPM_DPMT_DCFG,
++};
++
++/*
++ * Field layout of one device package inside the DPMT (DSM_DPM_DPMT_DCFG+).
++ * ASL (Cpu.asl, UUID 64B66B51, Case 1):
++ *   Package(){ "<path>", "<type>", Package(){constraints}, <control_type> }
++ */
++enum pwrap_dpm_dev_pkg_idx {
++	DPM_DEV_PATH = 0,
++	DPM_DEV_TYPE,
++	DPM_DEV_CONSTRAINTS,
++	DPM_DEV_CONTROL_TYPE,
++	DPM_DEV_PKG_COUNT,
++};
++
++struct pwrap_idle_constraints {
++	union {
++		struct {
++			u64 enable;
++			u64 device_state;
++			u64 comp_count;
++			u64 comp_states[PWRAP_MAX_COMP_NUM];
++		};
++		u64 values[PWRAP_MAX_COMP_NUM + 3];
++	};
++};
++
++/* Device configuration data structure */
++struct pwrap_dev_config {
++	char *device_path;
++	char *device_type;
++	struct pwrap_idle_constraints constraints;
++	enum pwrap_control_type control_type;
++	struct pwrap_scmi_config scmi_config;
++};
++
++/* Device control structure */
++struct pwrap_dev_ctrl {
++	u64 revision;
++	u64 count;
++	struct pwrap_dev_config *configs;
++};
++
++struct mtk_pwrap_device {
++	const char *name;
++	unsigned int dev_id;
++};
++
++/* Driver private data */
++struct pwrap_driver_data {
++	struct device *dev;
++	//struct pwrap_dev_ctrl dev_ctrl;
++	struct platform_device *pdev;
++	struct acpi_buffer acpi_path;
++	/* Platform id from the PLID method, 0 when unavailable */
++	unsigned long long plid;
++};
++
++/* Create the sysfs debug/test nodes (non-fatal; group is devm-managed) */
++int pwrap_create_sys_files(struct platform_device *pdev);
++
++/* Getter for static pwrap_dev_ctrl */
++struct pwrap_dev_ctrl *pwrap_get_dev_ctrl(void);
++void *pwrap_query_dev_config(const char *dev_path);
++
++/* ============================================================
++ * DPM device-control config from ACPI (UUID 64B66B51)
++ * ============================================================
++ *
++ * Implemented in acpiutil.c. Declared here because they operate on
++ * struct pwrap_dev_ctrl / pwrap_scmi_config, which are defined above.
++ */
++
++/**
++ * pwrap_acpi_normalize_path() - Pad ACPI NameSegs to 4 chars with '_'
++ * @in:  source path as written in the _DSM literal (e.g. "\\_SB.DSP1")
++ * @out: destination buffer of size @out_sz (>= PWRAP_DEV_PATH_MAX)
++ * @out_sz: size of @out
++ *
++ * ACPI NameSegs are fixed 4 bytes, short names trailing-padded with '_'
++ * (ACPI spec 19.2.2 / 5.3). acpi_get_name(ACPI_FULL_PATHNAME) emits the
++ * padded form, but _DSM string literals are unpadded. Normalizing makes
++ * the fetched path match the keys used by pwrap_query_dev_config().
++ *
++ * Return: 0 on success, -EINVAL on bad input, -ENOSPC if too long.
++ */
++int pwrap_acpi_normalize_path(const char *in, char *out, size_t out_sz);
++
++/**
++ * pwrap_acpi_fetch_dpm_config() - Populate pwrap_dev_ctrl from DPM _DSM
++ * @dev:  PEPD ACPI device
++ * @ctrl: device-control table to fill (configs[] is kalloc'd here)
++ *
++ * Evaluates UUID 64B66B51 function 1 (DPMT), parses every device package
++ * (path/type/constraints/control_type), normalizes the path, and for
++ * CTRL_BY_SCMI devices fetches the per-device SCMI dev_id via GDSC().
++ *
++ * Return: 0 on success, negative errno on failure.
++ */
++int pwrap_acpi_fetch_dpm_config(struct device *dev,
++				struct pwrap_dev_ctrl *ctrl);
++
++/**
++ * pwrap_acpi_dpm_config_free() - Free a pwrap_dev_ctrl built from ACPI
++ * @ctrl: table previously filled by pwrap_acpi_fetch_dpm_config()
++ *
++ * Frees each kstrdup'd device_path/device_type and the configs[] array.
++ */
++void pwrap_acpi_dpm_config_free(struct pwrap_dev_ctrl *ctrl);
++
++#endif
+diff --git a/drivers/soc/mediatek/power_wrap/inc/pwrap_scmi.h b/drivers/soc/mediatek/power_wrap/inc/pwrap_scmi.h
+new file mode 100644
+index 000000000..7347c163f
+--- /dev/null
++++ b/drivers/soc/mediatek/power_wrap/inc/pwrap_scmi.h
+@@ -0,0 +1,86 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Copyright (c) 2026 MediaTek Inc.
++ */
++#ifndef __MTK_PWRAP_SCMI_H__
++#define __MTK_PWRAP_SCMI_H__
++
++#include <linux/errno.h>
++#include <linux/types.h>
++
++#ifdef CONFIG_MTK_SSPM_CI
++int sspm_ci_set(u32 feature_id,
++	u32 p1, u32 p2, u32 p3, u32 p4, u32 p5);
++bool sspm_ci_available(void);
++#else
++static inline int sspm_ci_set(u32 feature_id,
++	u32 p1, u32 p2, u32 p3, u32 p4, u32 p5)
++{
++	return -ENODEV;
++}
++static inline bool sspm_ci_available(void)
++{
++	return false;
++}
++#endif /* CONFIG_MTK_SSPM_CI */
++
++#define PWRAP_SCMI_DEV_ACT_ID(_a)		((_a) & (U8_MAX << 24))
++#define PWRAP_SCMI_DEV_STATE(_s)		(((u8) (_s) & U8_MAX) << 16)
++#define PWRAP_SCMI_DEV_DRIV_CMPLT(_c)	(((u8) (_c) & U8_MAX) << 8)
++#define PWRAP_SCMI_SYS_TRANS(_t)		((u8) (_t) & U8_MAX)
++
++#define PWRAP_SCMI_DEV_ACT_PAYLOAD(_a, _s, _c, _t) \
++		(PWRAP_SCMI_DEV_ACT_ID(_a) | PWRAP_SCMI_DEV_STATE(_s) | \
++		PWRAP_SCMI_DEV_DRIV_CMPLT(_c) | PWRAP_SCMI_SYS_TRANS(_t))
++
++#define PWRAP_SCMI_COM_ACT_ID(_a)		((_a) & (U8_MAX << 24))
++#define PWRAP_SCMI_COM_IDX(_c)			(((u8) (_c) & U8_MAX) << 16)
++#define PWRAP_SCMI_COM_STATE(_s)		(((u8) (_s) & U8_MAX) << 8)
++#define PWRAP_COM_DRIV_NOTIFIED(_d)		((u8) (_d) & U8_MAX)
++
++#define PWRAP_SCMI_COM_ACT_PAYLOAD(_a, _c, _s, _d) \
++		(PWRAP_SCMI_COM_ACT_ID(_a) | PWRAP_SCMI_COM_IDX(_c) | \
++		PWRAP_SCMI_COM_STATE(_s) | PWRAP_COM_DRIV_NOTIFIED(_d))
++
++#define SCMI_PROBE_ACTION_ID		0x01000000
++#define SCMI_DEV_STATE_ACTION_ID	0x02000000
++#define SCMI_COM_IDLE_ACTION_ID		0x03000000
++#define SCMI_DEV_REQUEST_ACTION_ID	0x04000000
++#define SCMI_DEV_ABANDON_ACTION_ID	0x05000000
++
++#define SCMI_CONFIG_INIT(_dev)  { \
++		.feat_id = 0x0D, \
++		.dev_id = _dev, \
++		.data = { \
++			[SCMI_DEV_PROBE] = {SCMI_PROBE_ACTION_ID}, \
++			[SCMI_DEV_STATE] = {SCMI_DEV_STATE_ACTION_ID}, \
++			[SCMI_COM_IDLE] = {SCMI_COM_IDLE_ACTION_ID}, \
++			[SCMI_DEV_REQUEST] = {SCMI_DEV_REQUEST_ACTION_ID}, \
++			[SCMI_DEV_ADANDON] = {SCMI_DEV_ABANDON_ACTION_ID}, \
++		} \
++	}
++
++enum mtk_pwrap_scmi_notify {
++	SCMI_DEV_PROBE = 0,
++	SCMI_DEV_STATE,
++	SCMI_COM_IDLE,
++	SCMI_DEV_REQUEST,
++	SCMI_DEV_ADANDON,
++	SCMI_NOTIFY_NUMBER,
++};
++
++enum mtk_pwrap_scmi_data {
++	SCMI_DATA_00 = 0,
++	SCMI_DATA_01,
++	SCMI_DATA_02,
++	SCMI_DATA_03,
++	SCMI_DATA_NUMBER,
++};
++
++struct pwrap_scmi_config  {
++	u32 feat_id;
++	u32 dev_id;
++	u32 data[SCMI_NOTIFY_NUMBER][SCMI_DATA_NUMBER];
++};
++
++#endif
+diff --git a/drivers/soc/mediatek/power_wrap/power_wrap.c b/drivers/soc/mediatek/power_wrap/power_wrap.c
+new file mode 100644
+index 000000000..91b2a000e
+--- /dev/null
++++ b/drivers/soc/mediatek/power_wrap/power_wrap.c
+@@ -0,0 +1,987 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Copyright (c) 2026 MediaTek Inc.
++ */
++#include <linux/acpi.h>
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/miscdevice.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/notifier.h>
++#include <linux/platform_device.h>
++#include <linux/printk.h>
++#include <linux/slab.h>
++
++#include "power_wrap.h"
++
++/*
++ *	ACPI _DSM UUID for DPM
++ *	(64B66B51-38F7-3391-C689-4FA2109179AB)
++ */
++const guid_t pwrap_dsm_dpm_uuid = GUID_INIT(
++	0x64b66b51, 0x38f7, 0x3391,
++	0xc6, 0x89, 0x4f, 0xa2, 0x10, 0x91, 0x79, 0xab
++);
++
++enum mtk_pwrap_type {
++	NVDA6210,
++};
++
++enum acpi_crs_mem_res {
++	/* ACPI memory resource data type */
++	ACPI_CRS_MEM_RES0 = 0,
++	ACPI_CRS_MEM_RES1,
++	ACPI_CRS_MEM_RES_NUM,
++};
++
++enum acpi_crs_irq_res {
++	/* ACPI interrupt resource data type */
++	ACPI_CRS_IRQ_RES0 = 0,
++	ACPI_CRS_IRQ_RES1,
++	ACPI_CRS_IRQ_RES_NUM,
++};
++
++static struct pwrap_dev_ctrl dev_ctrl;
++
++/*
++ * DVFSRC enable flag in SPM SYSRAM.
++ *
++ * The Windows PEP driver (ppmnotify.c, PepPpmLpiSupported()) writes a DVFSRC
++ * enable flag into SPM SYSRAM so the firmware enables DVFSRC for the
++ * suspend/resume low-power flow. On Windows the address/length/value are
++ * seeded into the registry by nvpep.inx (AddReg) and read back at runtime;
++ * they are fixed platform constants, so we hardcode them here.
++ *
++ * Windows source values (nvpep.inx):
++ *   HKR,Parameters\DVFSRC,Offset,%REG_DWORD%,0x12FC00
++ *   HKR,Parameters\DVFSRC,Length,%REG_DWORD%,0x4
++ *   HKR,Parameters\DVFSRC,Value, %REG_DWORD%,0x1
++ *
++ * 0x12FC00 is an absolute physical address (not an offset into any base):
++ * Windows maps it directly via MmMapIoSpaceEx(), so the Linux equivalent is
++ * ioremap(0x12FC00, 4) + writel(0x1).
++ */
++#define PWRAP_PLID_MT8901		0x2	/* SOC_MT8901 */
++#define PWRAP_DVFSRC_FLAG_ADDR	0x12FC00
++#define PWRAP_DVFSRC_FLAG_LEN	0x4
++#define PWRAP_DVFSRC_FLAG_VAL	0x1
++
++/*
++ * USB4 resource-release hook.
++ *
++ * The bootloader leaves the USB4 hardware resources powered on when USB4 is
++ * not used. A single SCMI trigger to the SSPM (feature id 15, no params) tells
++ * the firmware to release them. This was previously a standalone one-call
++ * driver (usb4_hook.c / CONFIG_MTK_USB4_HOOK); it is folded into power_wrap
++ * here to avoid the overhead of a separate driver for a single API call.
++ *
++ * The release must run after the xHCI driver that owns the USB4 domain has
++ * probed: issued earlier, xHCI re-powers the domain and blocks the deepest
++ * suspend state. The xHCI driver can be a module that loads long after
++ * power_wrap (which is built in), so ordering by initcall level is not
++ * enough. Instead probe collects the xHCI controllers present in the ACPI
++ * namespace (PNP0D10/PNP0D15 platform devices) that have no driver yet and
++ * listens on the platform bus for their BUS_NOTIFY_BOUND_DRIVER events; the
++ * release is issued once the last of them has bound (immediately if none is
++ * pending). Controllers that never bind keep the release pending, which is
++ * the same outcome as before this driver existed, and a late_initcall logs
++ * that state once so it is visible in dmesg.
++ *
++ * The release is restricted to MT8901. The feature-id 15 trigger encodes
++ * an MT8901 USB4 resource-layout assumption, so gating on the platform id lets
++ * other platforms (e.g. MT8992) boot and be tested without reverting this
++ * change. The platform id is read from the PLID method on the power_wrap ACPI
++ * device (NVDA6210), mirroring the Windows PEP driver's AcpiGetPlatformId();
++ * the value matches the PEP PLAT_IDENTIFIER enum (SOC_MT8901 == 0x2).
++ */
++#define PWRAP_USB4_HOOK_FEATURE_ID	15	/* SSPM SCMI_USB4_HOOK */
++
++/* xHCI-compliant USB controllers as enumerated through ACPI. */
++static const struct acpi_device_id pwrap_usb4_xhci_ids[] = {
++	{ "PNP0D10", },
++	{ "PNP0D15", },
++	{ }
++};
++
++/*
++ * USB4-release state: the power_wrap device and the xHCI controllers still to
++ * bind, tracked by identity (with a device reference each).
++ *
++ * Lock order: the driver core sends BUS_NOTIFY_BOUND_DRIVER with the bound
++ * device's lock held and the notifier then takes pwrap_usb4_lock, so
++ * pwrap_usb4_lock is never held while a device lock is taken. The collection
++ * pass therefore runs without pwrap_usb4_lock: it takes each controller's
++ * device lock to read device_is_bound(), as the driver core requires, and
++ * only afterwards takes pwrap_usb4_lock to commit the list. A controller
++ * that binds between the notifier registration and that commit is recorded
++ * by the notifier in pwrap_usb4_early_bound[] and dropped from the list at
++ * commit time, so it is neither missed nor counted twice.
++ */
++#define PWRAP_USB4_MAX_XHCI	8
++static DEFINE_MUTEX(pwrap_usb4_lock);
++static struct device *pwrap_usb4_dev;
++static struct device *pwrap_usb4_pending[PWRAP_USB4_MAX_XHCI];
++static unsigned int pwrap_usb4_npending;
++static struct device *pwrap_usb4_early_bound[PWRAP_USB4_MAX_XHCI];
++static unsigned int pwrap_usb4_nearly;
++static bool pwrap_usb4_tracking;
++static bool pwrap_usb4_done;
++static struct notifier_block pwrap_usb4_nb;
++
++/* Controllers found unbound by the collection pass, before commit. */
++struct pwrap_usb4_scan {
++	struct device *dev[PWRAP_USB4_MAX_XHCI];
++	unsigned int n;
++};
++
++/*
++ * BestPerf performance setting register.
++ *
++ * A single 32-bit MMIO register that selects the SoC performance profile.
++ * Writing PWRAP_BEST_PERF_VAL puts the platform into its highest-performance
++ * operating point. The address/length/value are fixed platform constants, so
++ * they are hardcoded here.
++ *
++ * ioremap(ADDR, LEN) maps the register and writel(VAL) performs one 32-bit
++ * write; LEN is the size of the mapped window (4 bytes = one 32-bit register),
++ * NOT the value being written.
++ */
++#define PWRAP_PERF_SETTING_ADDR 0x1C871E00
++#define PWRAP_PERF_SETTING_LEN  0x4
++#define PWRAP_BEST_PERF_VAL     0x4
++
++/* Getter for static pwrap_dev_ctrl */
++struct pwrap_dev_ctrl *pwrap_get_dev_ctrl(void)
++{
++	return &dev_ctrl;
++}
++
++/*
++ * Query dev_config by device path.
++ * Return pointer to struct pwrap_dev_config as void*, NULL otherwise.
++ */
++void *pwrap_query_dev_config(const char *dev_path)
++{
++	struct pwrap_dev_ctrl *ctrl = pwrap_get_dev_ctrl();
++
++	if (!dev_path)
++		return NULL;
++
++	//pr_info("%s: search dev_path \"%s\"\n",
++	//	__func__, dev_path);
++
++	if (!ctrl || !ctrl->configs)
++		return NULL;
++
++	for (int i = 0; i < ctrl->count; ++i) {
++		char *cfg_path = ctrl->configs[i].device_path;
++		//pr_info("%s: device configs[%d] path %s\n",
++		//	__func__, i, ctrl->configs[i].device_path);
++		if (cfg_path && strcmp(dev_path, cfg_path) == 0)
++			return (void *) &ctrl->configs[i];
++	}
++	return NULL;
++}
++
++/*
++ * Common SCMI dispatch helper.
++ * Logs the raw payload, then calls sspm_ci_set() with the provided composite
++ * word as DATA_00 and the remaining three data words from the action slot.
++ * Returns the sspm_ci_set() return value, or -EINVAL if control_type is not
++ * CTRL_BY_SCMI.
++ */
++static int pwrap_scmi_dispatch(struct pwrap_dev_config *cfg,
++				   u8 action_idx, u32 composite,
++				   const char *action_name)
++{
++	if (cfg->control_type != CTRL_BY_SCMI) {
++		pr_warn("%s: control type 0x%x is not scmi for dev %s\n",
++			action_name, cfg->control_type, cfg->device_path);
++		return -EINVAL;
++	}
++
++	pr_debug("%s: scmi payload: 0x%x, 0x%x, 0x%x, 0x%x, 0x%x, 0x%x\n",
++		action_name,
++		cfg->scmi_config.feat_id,
++		cfg->scmi_config.dev_id,
++		composite,
++		cfg->scmi_config.data[action_idx][SCMI_DATA_01],
++		cfg->scmi_config.data[action_idx][SCMI_DATA_02],
++		cfg->scmi_config.data[action_idx][SCMI_DATA_03]);
++
++	return sspm_ci_set(cfg->scmi_config.feat_id,
++			   cfg->scmi_config.dev_id,
++			   composite,
++			   cfg->scmi_config.data[action_idx][SCMI_DATA_01],
++			   cfg->scmi_config.data[action_idx][SCMI_DATA_02],
++			   cfg->scmi_config.data[action_idx][SCMI_DATA_03]);
++}
++
++int mtk_pwrap_dev_request(void *dev_cfg)
++{
++	struct pwrap_dev_config *cfg = (struct pwrap_dev_config *)dev_cfg;
++
++	if (!cfg)
++		return -ENODEV;
++	return pwrap_scmi_dispatch(cfg, SCMI_DEV_REQUEST,
++				   cfg->scmi_config.data[SCMI_DEV_REQUEST][SCMI_DATA_00],
++				   __func__);
++}
++EXPORT_SYMBOL_GPL(mtk_pwrap_dev_request);
++
++/**
++ * mtk_send_power_control_req() - Send a client power control request to SSPM
++ * @pwrctlreq: caller-allocated and -filled request descriptor
++ *
++ * Entry point for other drivers that need to push a power control command to
++ * SSPM over the SCMI interface. The caller allocates and fills @pwrctlreq
++ * (including @dev and an @InBuffer pointing to a struct power_cntl_scmi_data).
++ *
++ * The flow is:
++ *   1. Validate @pwrctlreq and its buffers.
++ *   2. Resolve @dev's ACPI full pathname and use it to look up the matching
++ *      struct pwrap_dev_config (which carries the per-device scmi_config with
++ *      feat_id/dev_id and the SCMI_DEV_REQUEST data words).
++ *   3. Interpret @InBuffer as struct power_cntl_scmi_data.
++ *   4. OR the caller's requestId/customdata into the configured request data
++ *      words and issue sspm_ci_set().
++ *
++ * Return: 0 on success, negative errno on failure.
++ */
++int mtk_send_power_control_req(struct _power_cntrl_request *pwrctlreq)
++{
++	struct power_cntl_scmi_data *scmidata;
++	struct pwrap_scmi_config *scmicfg;
++	struct pwrap_dev_config *cfg;
++	struct acpi_device *adev;
++	struct acpi_buffer path = { ACPI_ALLOCATE_BUFFER, NULL };
++	acpi_status status;
++	int ret;
++
++	if (!pwrctlreq || !pwrctlreq->dev)
++		return -EINVAL;
++
++	if (!pwrctlreq->InBuffer ||
++	    pwrctlreq->InBufferSize < sizeof(struct power_cntl_scmi_data)) {
++		dev_err(pwrctlreq->dev, "%s: invalid input buffer\n", __func__);
++		return -EINVAL;
++	}
++
++	/* Extract the ACPI companion and its full pathname from dev. */
++	adev = ACPI_COMPANION(pwrctlreq->dev);
++	if (!adev) {
++		dev_err(pwrctlreq->dev, "%s: no ACPI companion\n", __func__);
++		return -ENODEV;
++	}
++
++	status = acpi_get_name(adev->handle, ACPI_FULL_PATHNAME, &path);
++	if (ACPI_FAILURE(status)) {
++		dev_err(pwrctlreq->dev, "%s: failed to get ACPI path\n", __func__);
++		return -EINVAL;
++	}
++
++	/* Use the ACPI path to fetch the per-device config / scmi_config. */
++	cfg = pwrap_query_dev_config((char *)path.pointer);
++	if (!cfg) {
++		dev_err(pwrctlreq->dev, "%s: no dev config for \"%s\"\n",
++			__func__, (char *)path.pointer);
++		ret = -ENODEV;
++		goto out;
++	}
++
++	if (cfg->control_type != CTRL_BY_SCMI) {
++		dev_warn(pwrctlreq->dev, "%s: control type 0x%x is not scmi for dev %s\n",
++			 __func__, cfg->control_type, cfg->device_path);
++		ret = -EINVAL;
++		goto out;
++	}
++
++	scmicfg = &cfg->scmi_config;
++
++	/* Interpret the caller's input buffer as SCMI request payload data. */
++	scmidata = (struct power_cntl_scmi_data *)pwrctlreq->InBuffer;
++
++	dev_dbg(pwrctlreq->dev,
++		"%s: scmi payload: 0x%x, 0x%x, 0x%x, 0x%x, 0x%x, 0x%x\n", __func__,
++		scmicfg->feat_id, scmicfg->dev_id,
++		scmicfg->data[SCMI_DEV_REQUEST][SCMI_DATA_00] | scmidata->requestId,
++		scmicfg->data[SCMI_DEV_REQUEST][SCMI_DATA_01] | scmidata->customdata[SCMI_DATA_00],
++		scmicfg->data[SCMI_DEV_REQUEST][SCMI_DATA_02] | scmidata->customdata[SCMI_DATA_01],
++		scmicfg->data[SCMI_DEV_REQUEST][SCMI_DATA_03] | scmidata->customdata[SCMI_DATA_02]);
++
++	ret = sspm_ci_set(scmicfg->feat_id, scmicfg->dev_id,
++		scmicfg->data[SCMI_DEV_REQUEST][SCMI_DATA_00] | scmidata->requestId,
++		scmicfg->data[SCMI_DEV_REQUEST][SCMI_DATA_01] | scmidata->customdata[SCMI_DATA_00],
++		scmicfg->data[SCMI_DEV_REQUEST][SCMI_DATA_02] | scmidata->customdata[SCMI_DATA_01],
++		scmicfg->data[SCMI_DEV_REQUEST][SCMI_DATA_03] | scmidata->customdata[SCMI_DATA_02]);
++
++	pwrctlreq->BytesReturned = 0;
++
++out:
++	ACPI_FREE(path.pointer);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(mtk_send_power_control_req);
++
++int mtk_pwrap_dev_remove(void *dev_cfg)
++{
++	struct pwrap_dev_config *cfg = (struct pwrap_dev_config *)dev_cfg;
++
++	if (!cfg)
++		return -ENODEV;
++	return pwrap_scmi_dispatch(cfg, SCMI_DEV_ADANDON,
++				   cfg->scmi_config.data[SCMI_DEV_ADANDON][SCMI_DATA_00],
++				   __func__);
++}
++EXPORT_SYMBOL_GPL(mtk_pwrap_dev_remove);
++
++int mtk_pwrap_dev_suspend(void *dev_cfg, u8 sys_trans)
++{
++	struct pwrap_dev_config *cfg = (struct pwrap_dev_config *)dev_cfg;
++	u32 composite;
++
++	if (!cfg)
++		return -ENODEV;
++	composite = PWRAP_SCMI_DEV_ACT_PAYLOAD(
++		cfg->scmi_config.data[SCMI_DEV_STATE][SCMI_DATA_00], DEV_STA_D3, 1, sys_trans);
++	return pwrap_scmi_dispatch(cfg, SCMI_DEV_STATE, composite, __func__);
++}
++EXPORT_SYMBOL_GPL(mtk_pwrap_dev_suspend);
++
++int mtk_pwrap_dev_resume(void *dev_cfg, u8 sys_trans)
++{
++	struct pwrap_dev_config *cfg = (struct pwrap_dev_config *)dev_cfg;
++	u32 composite;
++
++	if (!cfg)
++		return -ENODEV;
++	composite = PWRAP_SCMI_DEV_ACT_PAYLOAD(
++		cfg->scmi_config.data[SCMI_DEV_STATE][SCMI_DATA_00], DEV_STA_D0, 0, sys_trans);
++	return pwrap_scmi_dispatch(cfg, SCMI_DEV_STATE, composite, __func__);
++}
++EXPORT_SYMBOL_GPL(mtk_pwrap_dev_resume);
++
++int mtk_pwrap_com_idle(void *dev_cfg, u8 com_idx)
++{
++	struct pwrap_dev_config *cfg = (struct pwrap_dev_config *)dev_cfg;
++	u32 composite;
++
++	if (!cfg)
++		return -ENODEV;
++	composite = PWRAP_SCMI_DEV_ACT_PAYLOAD(
++		cfg->scmi_config.data[SCMI_COM_IDLE][SCMI_DATA_00], com_idx, COM_STA_L1, 1);
++	return pwrap_scmi_dispatch(cfg, SCMI_COM_IDLE, composite, __func__);
++}
++EXPORT_SYMBOL_GPL(mtk_pwrap_com_idle);
++
++int mtk_pwrap_com_active(void *dev_cfg, u8 com_idx)
++{
++	struct pwrap_dev_config *cfg = (struct pwrap_dev_config *)dev_cfg;
++	u32 composite;
++
++	if (!cfg)
++		return -ENODEV;
++	composite = PWRAP_SCMI_DEV_ACT_PAYLOAD(
++		cfg->scmi_config.data[SCMI_COM_IDLE][SCMI_DATA_00], com_idx, COM_STA_L0, 0);
++	return pwrap_scmi_dispatch(cfg, SCMI_COM_IDLE, composite, __func__);
++}
++EXPORT_SYMBOL_GPL(mtk_pwrap_com_active);
++
++/*
++ * Report whether Power Wrap device control is available for the device at
++ * @acpi_path: firmware describes a config entry for it and, for SCMI
++ * controlled devices, the SSPM transport is bound. Lets consumers tell
++ * "no device control on this platform" apart from a rejected SCMI command
++ * before calling mtk_pwrap_dev_probe().
++ */
++bool mtk_pwrap_dev_control_available(const char *acpi_path)
++{
++	struct pwrap_dev_config *cfg = pwrap_query_dev_config(acpi_path);
++
++	if (!cfg)
++		return false;
++	if (cfg->control_type == CTRL_BY_SCMI && !sspm_ci_available())
++		return false;
++	return true;
++}
++EXPORT_SYMBOL_GPL(mtk_pwrap_dev_control_available);
++
++/*
++ * Probe dev_config by ACPI path, with SCMI log if needed.
++ * Return pointer to struct pwrap_dev_config as void*, NULL otherwise.
++ */
++void *mtk_pwrap_dev_probe(const char *acpi_path)
++{
++	int ret = 0;
++	struct pwrap_dev_config *cfg =
++		(struct pwrap_dev_config *) pwrap_query_dev_config(acpi_path);
++
++	if (!cfg)
++		return NULL;
++
++	pr_info("%s: Device found at path %s\n", __func__, cfg->device_path);
++
++	if (cfg->control_type == CTRL_BY_SCMI) {
++		pr_info("%s: control type is scmi, payload: 0x%x, 0x%x, 0x%x, 0x%x, 0x%x, 0x%x\n",
++			__func__,
++			cfg->scmi_config.feat_id,
++			cfg->scmi_config.dev_id,
++			cfg->scmi_config.data[SCMI_DEV_PROBE][SCMI_DATA_00],
++			cfg->scmi_config.data[SCMI_DEV_PROBE][SCMI_DATA_01],
++			cfg->scmi_config.data[SCMI_DEV_PROBE][SCMI_DATA_02],
++			cfg->scmi_config.data[SCMI_DEV_PROBE][SCMI_DATA_03]);
++
++		ret = sspm_ci_set(
++			cfg->scmi_config.feat_id,
++			cfg->scmi_config.dev_id,
++			cfg->scmi_config.data[SCMI_DEV_PROBE][SCMI_DATA_00],
++			cfg->scmi_config.data[SCMI_DEV_PROBE][SCMI_DATA_01],
++			cfg->scmi_config.data[SCMI_DEV_PROBE][SCMI_DATA_02],
++			cfg->scmi_config.data[SCMI_DEV_PROBE][SCMI_DATA_03]);
++
++		if (ret) {
++			pr_warn("%s: scmi ret = %d for device \"%s\"\n",
++					__func__, ret, acpi_path);
++			cfg = NULL;
++		}
++	}
++	return (void *) cfg;
++}
++EXPORT_SYMBOL_GPL(mtk_pwrap_dev_probe);
++
++bool mtk_pwrap_dev_supports_state_control(void *dev_ctrl)
++{
++	struct pwrap_dev_config *cfg = dev_ctrl;
++
++	return cfg && cfg->control_type == CTRL_BY_SCMI;
++}
++EXPORT_SYMBOL_GPL(mtk_pwrap_dev_supports_state_control);
++
++static int pwrap_config_resource(struct platform_device *pdev, kernel_ulong_t driver_data)
++{
++	enum mtk_pwrap_type type;
++	struct resource *res;
++	int irq;
++
++	if (!pdev)
++		return -ENODEV;
++
++	type = (enum mtk_pwrap_type)driver_data;
++	switch (type) {
++	case NVDA6210:
++		res = platform_get_resource(pdev, IORESOURCE_MEM, ACPI_CRS_MEM_RES0);
++		if (!res) {
++			dev_err(&pdev->dev, "no memory resource for index: 0x%x\n",
++				ACPI_CRS_MEM_RES0);
++			return -ENOMEM;
++		}
++		dev_info(&pdev->dev, "ACPI MEM index 0x%x: start = 0x%llx, size = 0x%llx\n",
++			 ACPI_CRS_MEM_RES0,
++			 (unsigned long long)res->start,
++			 (unsigned long long)resource_size(res));
++
++		irq = platform_get_irq(pdev, ACPI_CRS_IRQ_RES0);
++		if (irq < 0) {
++			dev_err(&pdev->dev, "no IRQ resource for index: 0x%x, error: %d\n",
++				ACPI_CRS_IRQ_RES0, irq);
++			return irq;
++		}
++		dev_info(&pdev->dev, "ACPI IRQ index 0x%x: number = %d\n",
++			 ACPI_CRS_IRQ_RES0, irq);
++		break;
++	default:
++		dev_err(&pdev->dev, "not support memory resource for type: 0x%x\n", type);
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static int pwrap_acpi_config_init(struct device *dev)
++{
++	struct pwrap_dev_ctrl *ctrl = pwrap_get_dev_ctrl();
++	int err;
++
++	if (!dev)
++		return -ENODEV;
++
++	if (!ctrl)
++		return -EINVAL;
++
++	dev_info(dev, "Config dev ctrl info from ACPI data\n");
++
++	/*
++	 * Parse the full DPMT (UUID 64B66B51, func 1) into ctrl: device path,
++	 * type, constraints, control_type, and - for SCMI devices - the
++	 * per-device dev_id via GDSC(). Implemented in acpiutil.c.
++	 */
++	err = pwrap_acpi_fetch_dpm_config(dev, ctrl);
++	if (err) {
++		dev_err(dev, "Failed to fetch DPM config from ACPI: %d\n", err);
++		memset(ctrl, 0, sizeof(struct pwrap_dev_ctrl));
++	}
++
++	return err;
++}
++
++static void pwrap_free_acpi_path(void *pointer)
++{
++	ACPI_FREE(pointer);
++}
++
++/**
++ * pwrap_probe_init_resources() - Set up drvdata, ACPI path, and device configs
++ * @priv: driver private data (pdev/dev already set by caller)
++ * @adev: ACPI companion device
++ * @id:   matched ACPI device id (carries driver_data for resource config)
++ *
++ * Resolves the ACPI device path, configures the platform resources (MEM/IRQ),
++ * initializes the device control config from ACPI _DSM, and then runs the
++ * initial SCMI device probe against the populated
++ * config table. The device config init is non-fatal (logged as a warning);
++ * ACPI path resolution and resource config failures are fatal.
++ *
++ * Return: 0 on success, negative errno on a fatal resource/ACPI failure.
++ */
++static int pwrap_probe_init_resources(struct pwrap_driver_data *priv,
++					  struct acpi_device *adev,
++					  const struct acpi_device_id *id)
++{
++	struct platform_device *pdev = priv->pdev;
++	struct device *dev = priv->dev;
++	acpi_status status;
++	int ret;
++
++	priv->acpi_path.length = ACPI_ALLOCATE_BUFFER;
++	priv->acpi_path.pointer = NULL;
++	status = acpi_get_name(adev->handle, ACPI_FULL_PATHNAME, &priv->acpi_path);
++	if (ACPI_FAILURE(status)) {
++		dev_err(&pdev->dev, "Failed to get ACPI device path\n");
++		return -EINVAL;
++	}
++	ret = devm_add_action_or_reset(dev, pwrap_free_acpi_path,
++				       priv->acpi_path.pointer);
++	if (ret)
++		return ret;
++
++	ret = pwrap_config_resource(pdev, id->driver_data);
++	if (ret) {
++		dev_err(&pdev->dev, "failed to setup resource for type: 0x%x with error: 0x%x\n",
++			(enum mtk_pwrap_type)id->driver_data, ret);
++		return ret;
++	}
++
++	ret = pwrap_acpi_config_init(dev);
++	if (ret)
++		dev_warn(&pdev->dev,
++			 "Device config init failed: %d (SCMI device control disabled)\n",
++			 ret);
++
++	/*
++	 * Run the initial SCMI device probe only after the device-config table
++	 * has been populated by pwrap_acpi_config_init(); otherwise the lookup
++	 * walks an empty table and the boot-time SCMI probe is silently skipped.
++	 */
++	if (!mtk_pwrap_dev_probe((char *)priv->acpi_path.pointer))
++		dev_err(&pdev->dev, "Not find device config data\n");
++
++	return 0;
++}
++
++/**
++ * pwrap_write_dvfsrc_flag() - Enable DVFSRC via the SPM SYSRAM flag
++ * @dev: device (used for logging)
++ *
++ * Writes the DVFSRC enable flag into SPM SYSRAM so the firmware enables
++ * DVFSRC for the suspend/resume low-power flow. The flag address, length,
++ * and value are fixed platform constants (see PWRAP_DVFSRC_FLAG_* above).
++ *
++ * The flag is written once at probe. This mirrors the initial write done by
++ * the Windows PEP driver in PepPpmLpiSupported() (ppmnotify.c). SYSRAM
++ * contents are assumed to persist across the platform sleep states used on
++ * this target, so no resume-time re-write is performed.
++ *
++ * Failure to map the SYSRAM region is non-fatal: the driver continues so the
++ * SCMI device-control path stays functional.
++ */
++static void pwrap_write_dvfsrc_flag(struct device *dev)
++{
++	void __iomem *vaddr;
++
++	vaddr = ioremap(PWRAP_DVFSRC_FLAG_ADDR, PWRAP_DVFSRC_FLAG_LEN);
++	if (!vaddr) {
++		dev_warn(dev,
++			 "DVFSRC: failed to map SYSRAM flag at 0x%x (DVFSRC not enabled)\n",
++			 PWRAP_DVFSRC_FLAG_ADDR);
++		return;
++	}
++
++	writel(PWRAP_DVFSRC_FLAG_VAL, vaddr);
++
++	dev_info(dev,
++		 "DVFSRC: enabled via SYSRAM flag phys=0x%x len=0x%x val=0x%x\n",
++		 PWRAP_DVFSRC_FLAG_ADDR, PWRAP_DVFSRC_FLAG_LEN,
++		 PWRAP_DVFSRC_FLAG_VAL);
++
++	iounmap(vaddr);
++}
++
++/**
++ * pwrap_write_bestperf_flag() - Select the highest SoC performance profile
++ * @dev: device (used for logging)
++ *
++ * Writes PWRAP_BEST_PERF_VAL to the BestPerf setting register so the platform
++ * comes up in its highest-performance operating point. The register address,
++ * length, and value are fixed platform constants (see PWRAP_PERF_SETTING_*
++ * above).
++ *
++ *
++ * Failure to map the register is non-fatal: the driver continues so the SCMI
++ * device-control path stays functional.
++ */
++static void pwrap_write_bestperf_flag(struct device *dev)
++{
++	void __iomem *vaddr;
++
++	vaddr = ioremap(PWRAP_PERF_SETTING_ADDR, PWRAP_PERF_SETTING_LEN);
++	if (!vaddr) {
++		dev_warn(dev,
++			 "Perf: failed to map physical address 0x%x\n",
++			 PWRAP_PERF_SETTING_ADDR);
++		return;
++	}
++
++	writel(PWRAP_BEST_PERF_VAL, vaddr);
++
++	dev_info(dev,
++		 "BestPerf Mode enabled via address phys=0x%x len=0x%x val=0x%x\n",
++		 PWRAP_PERF_SETTING_ADDR, PWRAP_PERF_SETTING_LEN,
++		 PWRAP_BEST_PERF_VAL);
++
++	iounmap(vaddr);
++}
++
++/*
++ * pwrap_release_usb4_resources() - release USB4 hardware resources via SSPM
++ *
++ * Sends a single SCMI trigger (feature id 15, no params) telling the firmware
++ * to release the USB4 resources the bootloader leaves powered on. Called with
++ * pwrap_usb4_lock held, once, when the last xHCI controller has bound (see
++ * the USB4 hook note above). Best-effort: a release failure is logged but not
++ * escalated, and the hook is not re-armed.
++ */
++static void pwrap_release_usb4_resources(struct device *dev)
++{
++	int ret;
++
++	lockdep_assert_held(&pwrap_usb4_lock);
++
++	if (pwrap_usb4_done)
++		return;
++	pwrap_usb4_done = true;
++
++	ret = sspm_ci_set(PWRAP_USB4_HOOK_FEATURE_ID, 0, 0, 0, 0, 0);
++	if (ret)
++		dev_err(dev, "USB4: sspm_ci_set failed to release resources (%d)\n",
++			ret);
++	else
++		dev_info(dev, "USB4: SSPM released usb4 resources\n");
++}
++
++static bool pwrap_usb4_is_xhci(struct device *dev)
++{
++	return dev->bus == &platform_bus_type &&
++	       acpi_match_device(pwrap_usb4_xhci_ids, dev);
++}
++
++/*
++ * Collects the xHCI controllers that have no driver bound yet. Runs without
++ * pwrap_usb4_lock and takes each device's lock for device_is_bound(), as the
++ * driver core requires (see the lock order note above).
++ */
++static int pwrap_usb4_collect_unbound(struct device *dev, void *data)
++{
++	struct pwrap_usb4_scan *scan = data;
++	bool bound;
++
++	if (!pwrap_usb4_is_xhci(dev))
++		return 0;
++
++	device_lock(dev);
++	bound = device_is_bound(dev);
++	device_unlock(dev);
++	if (bound)
++		return 0;
++
++	if (scan->n >= PWRAP_USB4_MAX_XHCI) {
++		dev_warn(pwrap_usb4_dev,
++			 "USB4: more than %u xHCI controllers, not waiting for %s\n",
++			 PWRAP_USB4_MAX_XHCI, dev_name(dev));
++		return 0;
++	}
++
++	scan->dev[scan->n++] = get_device(dev);
++
++	return 0;
++}
++
++/* Drops @dev from an array of device references; true if it was there. */
++static bool pwrap_usb4_remove(struct device **arr, unsigned int *n,
++			      struct device *dev)
++{
++	unsigned int i;
++
++	for (i = 0; i < *n; i++) {
++		if (arr[i] != dev)
++			continue;
++		put_device(dev);
++		arr[i] = arr[--(*n)];
++		arr[*n] = NULL;
++		return true;
++	}
++
++	return false;
++}
++
++static int pwrap_usb4_bus_notify(struct notifier_block *nb,
++				 unsigned long action, void *data)
++{
++	struct device *dev = data;
++
++	if (action != BUS_NOTIFY_BOUND_DRIVER || !pwrap_usb4_is_xhci(dev))
++		return NOTIFY_DONE;
++
++	mutex_lock(&pwrap_usb4_lock);
++	if (pwrap_usb4_done) {
++		/* Nothing left to do. */
++	} else if (!pwrap_usb4_tracking) {
++		/*
++		 * Bound while the collection pass is still running: remember
++		 * it so the commit can drop it from whatever the pass found.
++		 */
++		if (pwrap_usb4_nearly < PWRAP_USB4_MAX_XHCI)
++			pwrap_usb4_early_bound[pwrap_usb4_nearly++] = get_device(dev);
++		else
++			dev_warn(pwrap_usb4_dev,
++				 "USB4: early bind of %s not recorded, release may wait on it\n",
++				 dev_name(dev));
++	} else if (pwrap_usb4_remove(pwrap_usb4_pending, &pwrap_usb4_npending,
++				     dev)) {
++		dev_dbg(pwrap_usb4_dev, "USB4: xHCI %s bound, %u pending\n",
++			dev_name(dev), pwrap_usb4_npending);
++		if (!pwrap_usb4_npending)
++			pwrap_release_usb4_resources(pwrap_usb4_dev);
++	}
++	mutex_unlock(&pwrap_usb4_lock);
++
++	return NOTIFY_OK;
++}
++
++/*
++ * pwrap_usb4_arm_release() - arm the USB4 release for when xHCI has bound
++ * @dev: the power_wrap device
++ *
++ * Restricted to MT8901 via the PLID platform id: on any other platform, or if
++ * PLID is not available, nothing is armed so the platform is unaffected.
++ * Three steps, none of them holding pwrap_usb4_lock together with a device
++ * lock: register the notifier; collect the unbound controllers under their
++ * device locks; then, under pwrap_usb4_lock, drop the ones the notifier saw
++ * bind in the meantime and commit the rest. The notifier stays registered:
++ * the driver is built in and never removed, and a completed release makes
++ * it a no-op.
++ */
++static void pwrap_usb4_arm_release(struct device *dev)
++{
++	struct pwrap_usb4_scan scan = { .n = 0 };
++	unsigned long long plid;
++	acpi_status status;
++	unsigned int i;
++	int ret;
++
++	status = acpi_evaluate_integer(ACPI_HANDLE(dev), "PLID", NULL, &plid);
++	if (ACPI_FAILURE(status)) {
++		dev_info(dev, "USB4: PLID unavailable (%s), skipping release\n",
++			 acpi_format_exception(status));
++		return;
++	}
++
++	if (plid != PWRAP_PLID_MT8901) {
++		dev_info(dev, "USB4: platform id 0x%llx is not MT8901, skipping release\n",
++			 plid);
++		return;
++	}
++
++	mutex_lock(&pwrap_usb4_lock);
++	pwrap_usb4_dev = dev;
++	pwrap_usb4_nb.notifier_call = pwrap_usb4_bus_notify;
++	ret = bus_register_notifier(&platform_bus_type, &pwrap_usb4_nb);
++	mutex_unlock(&pwrap_usb4_lock);
++	if (ret) {
++		dev_err(dev, "USB4: cannot register bus notifier (%d), release not armed\n",
++			ret);
++		return;
++	}
++
++	bus_for_each_dev(&platform_bus_type, NULL, &scan,
++			 pwrap_usb4_collect_unbound);
++
++	mutex_lock(&pwrap_usb4_lock);
++	for (i = 0; i < scan.n; i++) {
++		if (pwrap_usb4_remove(pwrap_usb4_early_bound, &pwrap_usb4_nearly,
++				      scan.dev[i]))
++			put_device(scan.dev[i]);	/* bound during the pass */
++		else
++			pwrap_usb4_pending[pwrap_usb4_npending++] = scan.dev[i];
++	}
++	while (pwrap_usb4_nearly)
++		put_device(pwrap_usb4_early_bound[--pwrap_usb4_nearly]);
++	pwrap_usb4_tracking = true;
++
++	if (pwrap_usb4_npending)
++		dev_info(dev, "USB4: release armed, waiting for %u xHCI controller(s) to bind\n",
++			 pwrap_usb4_npending);
++	else
++		pwrap_release_usb4_resources(dev);
++	mutex_unlock(&pwrap_usb4_lock);
++}
++
++/* Make a release that is still waiting on xHCI visible once boot settles. */
++static int __init pwrap_usb4_report_pending(void)
++{
++	mutex_lock(&pwrap_usb4_lock);
++	if (pwrap_usb4_tracking && !pwrap_usb4_done)
++		dev_info(pwrap_usb4_dev, "USB4: release still waiting for %u xHCI controller(s)\n",
++			 pwrap_usb4_npending);
++	mutex_unlock(&pwrap_usb4_lock);
++
++	return 0;
++}
++late_initcall(pwrap_usb4_report_pending);
++
++static int mtk_pwrap_probe(struct platform_device *pdev)
++{
++	const struct acpi_device_id	*id;
++	struct device *dev = &pdev->dev;
++	struct acpi_device *adev = ACPI_COMPANION(dev);
++	int ret;
++	struct pwrap_driver_data *priv;
++
++	if (!adev)
++		return -ENODEV;
++
++	id = acpi_match_device(dev->driver->acpi_match_table, dev);
++	if (!id)
++		return -ENODEV;
++
++	dev_info(&pdev->dev, "device probe for \"%s\"\n", id->id);
++
++	/*
++	 * dev_ctrl is one static table shared with every consumer; a second
++	 * matching device would replace it underneath them, so refuse it.
++	 */
++	if (pwrap_get_dev_ctrl()->configs)
++		return dev_err_probe(dev, -EBUSY,
++				     "power_wrap already bound, single instance only\n");
++
++	priv = devm_kzalloc(&pdev->dev, sizeof(*priv), GFP_KERNEL);
++	if (!priv)
++		return -ENOMEM;
++
++	platform_set_drvdata(pdev, priv);
++	priv->pdev = pdev;
++	priv->dev = dev;
++
++	/* Resolve ACPI path, configure resources, init device configs */
++	ret = pwrap_probe_init_resources(priv, adev, id);
++	if (ret)
++		return ret;
++
++	/*
++	 * The register writes below are MT8901 platform constants: gate them
++	 * on the PLID platform id so another SoC exposing this HID is left
++	 * untouched.
++	 */
++	if (ACPI_FAILURE(acpi_evaluate_integer(adev->handle, "PLID", NULL,
++					       &priv->plid)))
++		priv->plid = 0;
++
++	/*
++	 * Enable DVFSRC by writing the SPM SYSRAM flag. Ported from the
++	 * Windows PEP driver (PepPpmLpiSupported() in ppmnotify.c). Non-fatal.
++	 */
++	if (priv->plid == PWRAP_PLID_MT8901)
++		pwrap_write_dvfsrc_flag(dev);
++	else
++		dev_info(dev, "platform id 0x%llx is not MT8901, DVFSRC flag not written\n",
++			 priv->plid);
++
++	/*
++	 * Set performance mode to BestPerf setting by default on driver probe
++	 */
++	if (priv->plid == PWRAP_PLID_MT8901)
++		pwrap_write_bestperf_flag(dev);
++	else
++		dev_info(dev, "platform id 0x%llx is not MT8901, BestPerf not requested\n",
++			 priv->plid);
++
++	/*
++	 * The sysfs nodes are debug/test hooks. Their creation must not fail
++	 * probe or disable the driver, so log a warning and continue if the
++	 * attribute group could not be added.
++	 */
++	ret = pwrap_create_sys_files(pdev);
++	if (ret)
++		dev_warn(&pdev->dev,
++			 "failed to create sysfs nodes: %d (continuing)\n", ret);
++
++	/* Release the USB4 resources once xHCI has bound (see the hook note). */
++	pwrap_usb4_arm_release(dev);
++
++	return 0;
++}
++
++#ifdef CONFIG_ACPI
++static const struct acpi_device_id mtk_pwrap_acpi_ids[] = {
++	{ .id = "NVDA6210", .driver_data = NVDA6210 },
++	{ /* sentinel */ },
++};
++MODULE_DEVICE_TABLE(acpi, mtk_pwrap_acpi_ids);
++#endif /* CONFIG_ACPI */
++
++static struct platform_driver mtk_pwrap_driver = {
++	.driver = {
++		.name = "mtk_pwrap",
++#ifdef CONFIG_ACPI
++		.acpi_match_table = mtk_pwrap_acpi_ids,
++#endif /* CONFIG_ACPI */
++		/*
++		 * mtk_pwrap_dev_probe() hands consumers raw pointers into the
++		 * dev_ctrl configs[] table. The driver is built in, the ACPI
++		 * device is never hot-removed and there is no remove callback,
++		 * so the table lives for the lifetime of the kernel and those
++		 * pointers stay valid. Suppress the sysfs bind/unbind
++		 * attributes so userspace cannot rebind the driver either.
++		 */
++		.suppress_bind_attrs = true,
++	},
++	.probe = mtk_pwrap_probe,
++};
++
++static int __init power_wrap_init(void)
++{
++	int ret = 0;
++
++	ret = platform_driver_register(&mtk_pwrap_driver);
++
++	pr_info("%s driver register: %d\n", __func__, ret);
++
++	return ret;
++}
++
++/*
++ * This driver is built-in (obj-y) and bound for the lifetime of the system;
++ * it provides no module_exit() and no platform remove callback.
++ */
++subsys_initcall(power_wrap_init);
++MODULE_LICENSE("GPL");
+diff --git a/drivers/soc/mediatek/power_wrap/power_wrap_sysfs.c b/drivers/soc/mediatek/power_wrap/power_wrap_sysfs.c
+new file mode 100644
+index 000000000..9ea5ba69e
+--- /dev/null
++++ b/drivers/soc/mediatek/power_wrap/power_wrap_sysfs.c
+@@ -0,0 +1,605 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Copyright (c) 2026 MediaTek Inc.
++ *
++ * power_wrap_sysfs.c - sysfs interface for the power_wrap driver
++ */
++
++#include <linux/module.h>
++#include <linux/kernel.h>
++#include <linux/init.h>
++#include <linux/acpi.h>
++#include <linux/device.h>
++#include <linux/mutex.h>
++#include <linux/sysfs.h>
++#include <linux/kobject.h>
++#include <linux/slab.h>
++
++#include "power_wrap.h"
++
++#define SYSFS_BUF_SIZE         128
++
++/*
++ * search_path caches the last path written via pwrap_dev_config_query_store()
++ * for the paired _show() to look up. It is shared state, so serialize all
++ * store/show access under search_path_lock to prevent a concurrent writer from
++ * tearing the string a reader is parsing.
++ */
++static char search_path[SYSFS_BUF_SIZE];
++static DEFINE_MUTEX(search_path_lock);
++
++/**
++ * pwrap_sysfs_get_cfg() - Parse an ACPI path from a sysfs write and look it up
++ * @buf:     sysfs write buffer (NOT NUL-terminated; @count valid bytes)
++ * @count:   number of bytes written
++ * @path:    caller-provided output buffer of size SYSFS_BUF_SIZE
++ * @out_cfg: receives the matching struct pwrap_dev_config pointer on success
++ *
++ * Copies @count bytes into @path, NUL-terminates, strips a trailing newline,
++ * logs the parsed path, and looks up the device config via
++ * pwrap_query_dev_config().
++ *
++ * Return: 0 and sets *@out_cfg on success, -EINVAL if the input exceeds the
++ *         buffer, -ENODEV if no device config matches the path.
++ */
++static int pwrap_sysfs_get_cfg(const char *buf, size_t count, char *path,
++				   void **out_cfg)
++{
++	char norm[SYSFS_BUF_SIZE];
++
++	if (count >= SYSFS_BUF_SIZE)
++		return -EINVAL;
++
++	memcpy(path, buf, count);
++	path[count] = '\0';
++	if (count > 0 && path[count - 1] == '\n')
++		path[count - 1] = '\0';
++
++	pr_info("power_wrap sysfs: user input acpi device path = %s\n", path);
++
++	/*
++	 * Device configs are stored under padded ACPI paths (\_SB_.USB0);
++	 * accept the unpadded spelling users type (\_SB.USB0) too.
++	 */
++	if (pwrap_acpi_normalize_path(path, norm, sizeof(norm)))
++		return -EINVAL;
++
++	*out_cfg = pwrap_query_dev_config(norm);
++	if (!*out_cfg) {
++		pr_warn("power_wrap sysfs: no device config for path %s\n", path);
++		return -ENODEV;
++	}
++
++	return 0;
++}
++
++static ssize_t pwrap_dev_probe_show(struct device *dev,
++						  struct device_attribute *attr,
++						  char *buf)
++{
++	int len = 0;
++	struct pwrap_dev_ctrl *ctrl = pwrap_get_dev_ctrl();
++
++	if (!ctrl) {
++		len += scnprintf(buf + len, PAGE_SIZE - len,
++			"pwrap_dev_ctrl not available\n");
++		return len;
++	}
++
++	len += scnprintf(buf + len, PAGE_SIZE - len,
++		"revision = %llu\ncount = %llu\n", ctrl->revision, ctrl->count);
++
++	if (ctrl->count > 0 && ctrl->configs) {
++		len += scnprintf(buf + len, PAGE_SIZE - len,
++			"Device List:\n");
++		for (int i = 0; i < ctrl->count && len < PAGE_SIZE - 1; ++i) {
++			const char *path = ctrl->configs[i].device_path ?
++				ctrl->configs[i].device_path : "(null)";
++			int type = ctrl->configs[i].control_type;
++
++			len += scnprintf(buf + len, PAGE_SIZE - len,
++				"  [%d] device_path = %s, control_type = %d", i, path, type);
++			switch (type) {
++			case CTRL_NONE:
++				len += scnprintf(buf + len, PAGE_SIZE - len, " (CTRL_NONE)");
++				break;
++			case CTRL_BY_PWRAP:
++				len += scnprintf(buf + len, PAGE_SIZE - len, " (CTRL_BY_PWRAP)");
++				break;
++			case CTRL_BY_SCMI:
++				len += scnprintf(buf + len, PAGE_SIZE - len, " (CTRL_BY_SCMI)");
++				break;
++			default:
++				len += scnprintf(buf + len, PAGE_SIZE - len, " (UNKNOWN)");
++				break;
++			}
++			len += scnprintf(buf + len, PAGE_SIZE - len, "\n");
++			if (len >= PAGE_SIZE - 1) {
++				len += scnprintf(buf + len, PAGE_SIZE - len, "[truncated]\n");
++				break;
++			}
++		}
++	}
++
++	return len;
++}
++
++static ssize_t pwrap_dev_probe_store(struct device *dev,
++							struct device_attribute *attr,
++							const char *buf, size_t count)
++{
++	char acpi_path[SYSFS_BUF_SIZE];
++	char norm[SYSFS_BUF_SIZE];
++	void *dev_cfg;
++
++	if (count >= SYSFS_BUF_SIZE)
++		return -EINVAL;
++
++	memcpy(acpi_path, buf, count);
++	acpi_path[count] = '\0';
++	if (count > 0 && acpi_path[count - 1] == '\n')
++		acpi_path[count - 1] = '\0';
++
++	pr_info("power_wrap sysfs: user input acpi device path = %s\n", acpi_path);
++
++	/* The config table holds padded paths (\_SB_.USB0); accept the unpadded form too. */
++	if (pwrap_acpi_normalize_path(acpi_path, norm, sizeof(norm)))
++		return -EINVAL;
++
++	dev_cfg = mtk_pwrap_dev_probe(norm);
++	if (!dev_cfg) {
++		pr_warn("power_wrap sysfs: device probe failed for path %s\n",
++			acpi_path);
++		return -ENODEV;
++	}
++
++	return count;
++}
++DEVICE_ATTR_RW(pwrap_dev_probe);
++
++static ssize_t pwrap_dev_remove_store(struct device *dev,
++							struct device_attribute *attr,
++							const char *buf, size_t count)
++{
++	char acpi_path[SYSFS_BUF_SIZE];
++	void *dev_cfg;
++	int err;
++
++	err = pwrap_sysfs_get_cfg(buf, count, acpi_path, &dev_cfg);
++	if (err)
++		return err;
++
++	err = mtk_pwrap_dev_remove(dev_cfg);
++	if (err)
++		return err;
++
++	return count;
++}
++DEVICE_ATTR_WO(pwrap_dev_remove);
++
++static ssize_t pwrap_dev_request_store(struct device *dev,
++							struct device_attribute *attr,
++							const char *buf, size_t count)
++{
++	char acpi_path[SYSFS_BUF_SIZE];
++	void *dev_cfg;
++	int err;
++
++	err = pwrap_sysfs_get_cfg(buf, count, acpi_path, &dev_cfg);
++	if (err)
++		return err;
++
++	err = mtk_pwrap_dev_request(dev_cfg);
++	if (err)
++		return err;
++
++	return count;
++}
++DEVICE_ATTR_WO(pwrap_dev_request);
++
++static ssize_t pwrap_dev_suspend_store(struct device *dev,
++							struct device_attribute *attr,
++							const char *buf, size_t count)
++{
++	char acpi_path[SYSFS_BUF_SIZE];
++	void *dev_cfg;
++	int err;
++
++	err = pwrap_sysfs_get_cfg(buf, count, acpi_path, &dev_cfg);
++	if (err)
++		return err;
++
++	err = mtk_pwrap_dev_suspend(dev_cfg, 0);
++	if (err)
++		return err;
++
++	return count;
++}
++DEVICE_ATTR_WO(pwrap_dev_suspend);
++
++static ssize_t pwrap_dev_resume_store(struct device *dev,
++							struct device_attribute *attr,
++							const char *buf, size_t count)
++{
++	char acpi_path[SYSFS_BUF_SIZE];
++	void *dev_cfg;
++	int err;
++
++	err = pwrap_sysfs_get_cfg(buf, count, acpi_path, &dev_cfg);
++	if (err)
++		return err;
++
++	err = mtk_pwrap_dev_resume(dev_cfg, 0);
++	if (err)
++		return err;
++
++	return count;
++}
++DEVICE_ATTR_WO(pwrap_dev_resume);
++
++static ssize_t pwrap_com_idle_store(struct device *dev,
++							struct device_attribute *attr,
++							const char *buf, size_t count)
++{
++	char acpi_path[SYSFS_BUF_SIZE];
++	void *dev_cfg;
++	int err;
++
++	err = pwrap_sysfs_get_cfg(buf, count, acpi_path, &dev_cfg);
++	if (err)
++		return err;
++
++	err = mtk_pwrap_com_idle(dev_cfg, 0);
++	if (err)
++		return err;
++
++	return count;
++}
++DEVICE_ATTR_WO(pwrap_com_idle);
++
++static ssize_t pwrap_com_active_store(struct device *dev,
++							struct device_attribute *attr,
++							const char *buf, size_t count)
++{
++	char acpi_path[SYSFS_BUF_SIZE];
++	void *dev_cfg;
++	int err;
++
++	err = pwrap_sysfs_get_cfg(buf, count, acpi_path, &dev_cfg);
++	if (err)
++		return err;
++
++	err = mtk_pwrap_com_active(dev_cfg, 0);
++	if (err)
++		return err;
++
++	return count;
++}
++DEVICE_ATTR_WO(pwrap_com_active);
++
++static ssize_t pwrap_dev_config_query_show(struct device *dev,
++							struct device_attribute *attr,
++							char *buf)
++{
++	struct pwrap_dev_config *dev_cfg;
++	int len = 0;
++	int i, j;
++
++	mutex_lock(&search_path_lock);
++
++	if (search_path[0] == '\0') {
++		len += scnprintf(buf + len, PAGE_SIZE - len,
++			"No device path set for search\n");
++		mutex_unlock(&search_path_lock);
++		return len;
++	}
++
++	dev_cfg = (struct pwrap_dev_config *) pwrap_query_dev_config(search_path);
++	mutex_unlock(&search_path_lock);
++	if (!dev_cfg)
++		return -ENODEV;
++
++	len += scnprintf(buf + len, PAGE_SIZE - len,
++		"device_path = %s\n", dev_cfg->device_path ? dev_cfg->device_path : "(null)");
++	len += scnprintf(buf + len, PAGE_SIZE - len,
++		"device_type = %s\n", dev_cfg->device_type ? dev_cfg->device_type : "(null)");
++
++	// constraints
++	len += scnprintf(buf + len, PAGE_SIZE - len,
++		"constraints:\n");
++	len += scnprintf(buf + len, PAGE_SIZE - len,
++		"  enable = %llu\n", dev_cfg->constraints.enable);
++	len += scnprintf(buf + len, PAGE_SIZE - len,
++		"  device_state = %llu\n", dev_cfg->constraints.device_state);
++	len += scnprintf(buf + len, PAGE_SIZE - len,
++		"  comp_count = %llu\n", dev_cfg->constraints.comp_count);
++	len += scnprintf(buf + len, PAGE_SIZE - len,
++		"  comp_states = [");
++	for (i = 0; i < dev_cfg->constraints.comp_count; i++) {
++		len += scnprintf(buf + len, PAGE_SIZE - len,
++			"%llu%s", dev_cfg->constraints.comp_states[i],
++			(i < dev_cfg->constraints.comp_count - 1) ? ", " : "");
++	}
++	len += scnprintf(buf + len, PAGE_SIZE - len, "]\n");
++
++	// control_type
++	len += scnprintf(buf + len, PAGE_SIZE - len,
++		"control_type = %d", dev_cfg->control_type);
++	switch (dev_cfg->control_type) {
++	case CTRL_NONE:
++		len += scnprintf(buf + len, PAGE_SIZE - len, " (CTRL_NONE)\n");
++		break;
++	case CTRL_BY_PWRAP:
++		len += scnprintf(buf + len, PAGE_SIZE - len, " (CTRL_BY_PWRAP)\n");
++		break;
++	case CTRL_BY_SCMI:
++		len += scnprintf(buf + len, PAGE_SIZE - len, " (CTRL_BY_SCMI)\n");
++		break;
++	default:
++		len += scnprintf(buf + len, PAGE_SIZE - len, " (UNKNOWN)\n");
++		break;
++	}
++
++	// scmi_config
++	len += scnprintf(buf + len, PAGE_SIZE - len,
++		"scmi_config:\n");
++	len += scnprintf(buf + len, PAGE_SIZE - len,
++		"  feat_id = 0x%x\n", dev_cfg->scmi_config.feat_id);
++	len += scnprintf(buf + len, PAGE_SIZE - len,
++		"  dev_id = 0x%x\n", dev_cfg->scmi_config.dev_id);
++	len += scnprintf(buf + len, PAGE_SIZE - len,
++		"  data = [\n");
++	for (i = 0; i < SCMI_NOTIFY_NUMBER; i++) {
++		len += scnprintf(buf + len, PAGE_SIZE - len, "    [");
++		for (j = 0; j < SCMI_DATA_NUMBER; j++) {
++			len += scnprintf(buf + len, PAGE_SIZE - len,
++				"0x%x%s", dev_cfg->scmi_config.data[i][j],
++				(j < SCMI_DATA_NUMBER - 1) ? ", " : "");
++		}
++		len += scnprintf(buf + len, PAGE_SIZE - len, "]\n");
++	}
++	len += scnprintf(buf + len, PAGE_SIZE - len, "  ]\n");
++
++	return len;
++}
++
++static ssize_t pwrap_dev_config_query_store(struct device *dev,
++							struct device_attribute *attr,
++							const char *buf, size_t count)
++{
++	char raw[SYSFS_BUF_SIZE];
++
++	if (count >= SYSFS_BUF_SIZE)
++		return -EINVAL;
++
++	memcpy(raw, buf, count);
++	raw[count] = '\0';
++	if (count > 0 && raw[count - 1] == '\n')
++		raw[count - 1] = '\0';
++
++	mutex_lock(&search_path_lock);
++
++	/* Store the padded form so the lookup in _show() matches the table. */
++	if (pwrap_acpi_normalize_path(raw, search_path, sizeof(search_path))) {
++		search_path[0] = '\0';
++		mutex_unlock(&search_path_lock);
++		return -EINVAL;
++	}
++
++	pr_info("power_wrap sysfs: user input acpi device path = %s\n",
++		search_path);
++
++	mutex_unlock(&search_path_lock);
++
++	return count;
++}
++DEVICE_ATTR_RW(pwrap_dev_config_query);
++
++/*
++ * pwrap_power_ctrl_req_store - Exercise the mtk_send_power_control_req() client API
++ *
++ * Test/debug trigger for the public power control request entry point that
++ * external consumer drivers (e.g. xhci-mtk-v2) call. It drives the real API
++ * path end to end: resolve an ACPI path to its acpi_device, find its bound
++ * physical device, and hand that to mtk_send_power_control_req() (whose
++ * ACPI_COMPANION() then resolves it back to the ACPI node), which looks up
++ * the per-device CTRL_BY_SCMI config and issues sspm_ci_set(). This lets the
++ * client API be validated without needing the consumer driver to suspend.
++ *
++ * Input: "<acpi_path> [requestId] [customdata0] [customdata1] [customdata2]"
++ *        requestId/customdata are optional hex values (default 0). requestId
++ *        is OR'd into the SCMI_DATA_00 (action) word; customdata into the
++ *        three following words, exactly as a real client request would be.
++ *
++ * Usage:
++ *   echo '\_SB.USB0 0x02'      > /sys/bus/platform/devices/<dev>/pwrap_power_ctrl_req
++ *   echo '\_SB.USB0 0x1 0 0 0' > /sys/bus/platform/devices/<dev>/pwrap_power_ctrl_req
++ */
++/*
++ * acpi_get_first_physical_node() drops adev->physical_node_lock before it
++ * returns, so the struct device it points to can be unbound from the ACPI
++ * node and released before the caller gets to take a reference. Walk the
++ * physical node list here instead and take the reference while the lock is
++ * held, so the pointer handed back is always one the caller owns.
++ */
++static struct device *pwrap_get_first_physical_node(struct acpi_device *adev)
++{
++	struct acpi_device_physical_node *node;
++	struct device *dev = NULL;
++
++	mutex_lock(&adev->physical_node_lock);
++	node = list_first_entry_or_null(&adev->physical_node_list,
++					struct acpi_device_physical_node, node);
++	if (node)
++		dev = get_device(node->dev);
++	mutex_unlock(&adev->physical_node_lock);
++
++	return dev;
++}
++
++static ssize_t pwrap_power_ctrl_req_store(struct device *dev,
++						  struct device_attribute *attr,
++						  const char *buf, size_t count)
++{
++	char kbuf[SYSFS_BUF_SIZE];
++	char path[SYSFS_BUF_SIZE];
++	u8 reqid = 0;
++	u32 cdata[POWER_WRAP_SCMI_DATA_MAX_INDEX] = { 0 };
++	struct power_cntl_scmi_data scmidata;
++	struct _power_cntrl_request req;
++	struct acpi_device *adev;
++	struct device *phys_dev;
++	acpi_handle handle;
++	acpi_status status;
++	char *p, *tok;
++	int i, ret;
++
++	if (count >= SYSFS_BUF_SIZE)
++		return -EINVAL;
++
++	memcpy(kbuf, buf, count);
++	kbuf[count] = '\0';
++
++	/*
++	 * Strict tokenized parse of "<acpi_path> [reqId] [c0] [c1] [c2]".
++	 * The path is mandatory; reqId and the customdata words are optional
++	 * hex values. Any unparseable field or extra trailing token is
++	 * rejected so malformed input is never silently accepted. reqId is
++	 * parsed with kstrtou8() so a value > 0xff is an error rather than
++	 * being silently truncated to a u8.
++	 */
++	p = kbuf;
++
++	/* Mandatory first token: the ACPI path. */
++	do {
++		tok = strsep(&p, " \t\n");
++	} while (tok && *tok == '\0');
++	if (!tok || *tok == '\0')
++		return -EINVAL;
++	if (strscpy(path, tok, sizeof(path)) < 0)
++		return -EINVAL;
++
++	/* Optional numeric tokens: reqId, then up to 3 customdata words. */
++	for (i = 0; i <= POWER_WRAP_SCMI_DATA_MAX_INDEX; i++) {
++		do {
++			tok = strsep(&p, " \t\n");
++		} while (tok && *tok == '\0');
++		if (!tok)
++			break;
++
++		if (i == 0) {
++			if (kstrtou8(tok, 16, &reqid))
++				return -EINVAL;
++		} else if (kstrtou32(tok, 16, &cdata[i - 1])) {
++			return -EINVAL;
++		}
++	}
++
++	/* Reject any leftover tokens beyond the expected fields. */
++	while (p) {
++		tok = strsep(&p, " \t\n");
++		if (tok && *tok != '\0')
++			return -EINVAL;
++	}
++
++	/* Resolve the ACPI path to a device we can hand to the client API. */
++	status = acpi_get_handle(NULL, path, &handle);
++	if (ACPI_FAILURE(status)) {
++		pr_warn("power_wrap sysfs: cannot resolve ACPI path %s\n", path);
++		return -ENODEV;
++	}
++
++	adev = acpi_get_acpi_dev(handle);
++	if (!adev) {
++		pr_warn("power_wrap sysfs: no acpi_device for %s\n", path);
++		return -ENODEV;
++	}
++
++	/*
++	 * mtk_send_power_control_req() resolves the ACPI companion via
++	 * ACPI_COMPANION(dev), which reads dev->fwnode. An acpi_device's own
++	 * embedded struct device does NOT have its fwnode set back to the ACPI
++	 * node, so &adev->dev would yield a NULL companion. The bound physical
++	 * device (e.g. the xhci-plat platform_device for \_SB.USB0) is the one
++	 * whose dev->fwnode is the ACPI companion — and it's exactly the dev a
++	 * real consumer driver passes. Use it.
++	 *
++	 * The reference on the physical device is taken under the ACPI
++	 * device's physical_node_lock (see pwrap_get_first_physical_node())
++	 * before the acpi_device reference acquired by acpi_get_acpi_dev() is
++	 * dropped.
++	 */
++	phys_dev = pwrap_get_first_physical_node(adev);
++	acpi_dev_put(adev);
++
++	if (!phys_dev) {
++		pr_warn("power_wrap sysfs: no bound physical device for %s (driver not bound?)\n",
++			path);
++		return -ENODEV;
++	}
++
++	scmidata.requestId = reqid;
++	scmidata.customdata[0] = cdata[0];
++	scmidata.customdata[1] = cdata[1];
++	scmidata.customdata[2] = cdata[2];
++
++	req.dev = phys_dev;
++	req.InBuffer = &scmidata;
++	req.InBufferSize = sizeof(scmidata);
++	req.OutBuffer = NULL;
++	req.OutBufferSize = 0;
++	req.BytesReturned = 0;
++
++	pr_info("power_wrap sysfs: power_ctrl_req path=%s reqId=0x%x custom=[0x%x,0x%x,0x%x]\n",
++		path, reqid, cdata[0], cdata[1], cdata[2]);
++
++	ret = mtk_send_power_control_req(&req);
++	put_device(phys_dev);
++
++	if (ret) {
++		pr_warn("power_wrap sysfs: power_ctrl_req failed: %d\n", ret);
++		return ret;
++	}
++
++	return count;
++}
++DEVICE_ATTR_WO(pwrap_power_ctrl_req);
++
++static struct attribute *pwrap_attrs[] = {
++	&dev_attr_pwrap_dev_probe.attr,
++	&dev_attr_pwrap_dev_remove.attr,
++	&dev_attr_pwrap_dev_request.attr,
++	&dev_attr_pwrap_dev_suspend.attr,
++	&dev_attr_pwrap_dev_resume.attr,
++	&dev_attr_pwrap_com_idle.attr,
++	&dev_attr_pwrap_com_active.attr,
++	&dev_attr_pwrap_dev_config_query.attr,
++	&dev_attr_pwrap_power_ctrl_req.attr,
++	NULL,
++};
++
++static const struct attribute_group pwrap_group = {
++	.attrs = pwrap_attrs,
++};
++
++/**
++ * pwrap_create_sys_files() - Create the sysfs debug/test nodes
++ * @pdev: the power_wrap platform device
++ *
++ * Registers all nodes as one atomic attribute group: creation is
++ * all-or-nothing, so there is never a partial sysfs ABI. The group is
++ * devm-managed and removed automatically on unbind.
++ *
++ * These are debug/test nodes, so a creation failure must NOT fail probe or
++ * disable the driver - the SCMI device-control path stays functional either
++ * way. The caller logs and ignores the return value.
++ *
++ * Return: 0 on success, negative errno if the group could not be added.
++ */
++int pwrap_create_sys_files(struct platform_device *pdev)
++{
++	if (!pdev)
++		return -EINVAL;
++
++	return devm_device_add_group(&pdev->dev, &pwrap_group);
++}
+diff --git a/drivers/soc/mediatek/sspm_ci/Makefile b/drivers/soc/mediatek/sspm_ci/Makefile
+new file mode 100644
+index 000000000..5d47409a2
+--- /dev/null
++++ b/drivers/soc/mediatek/sspm_ci/Makefile
+@@ -0,0 +1,9 @@
++# SPDX-License-Identifier: GPL-2.0
++# Copyright (C) 2026 MediaTek Inc.
++#
++LOCAL_CHIP_NAME :=
++
++obj-$(CONFIG_MTK_SSPM_CI) += sspm_ci.o
++
++ccflags-y += -Werror -Wall
++ccflags-y += -I$(src)/
+diff --git a/drivers/soc/mediatek/sspm_ci/sspm_ci.c b/drivers/soc/mediatek/sspm_ci/sspm_ci.c
+new file mode 100644
+index 000000000..e984bb637
+--- /dev/null
++++ b/drivers/soc/mediatek/sspm_ci/sspm_ci.c
+@@ -0,0 +1,540 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Copyright (C) 2026 MediaTek Inc.
++ *
++ * MediaTek SSPM control interface driver
++ */
++
++#include <linux/acpi.h>
++#include <linux/delay.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/stddef.h>
++#include <linux/platform_device.h>
++#include <linux/version.h>
++
++#include "sspm_ci.h"
++
++/* MBOX */
++#define MBOX_BOX(id, ofs)	(sspm_mbox_iomap + (id * 0x10000) + ofs)
++#define MBOX_IN_SET(id)		(sspm_mbox_iomap + (id * 0x10000) + 0x1000)
++#define MBOX_OUT_CLR(id)	(sspm_mbox_iomap + (id * 0x10000) + 0x1004)
++
++/* SCMI */
++#define SCMI_MESSAGE_HEADER_MESSAGE_ID_POS		0
++#define SCMI_MESSAGE_HEADER_MESSAGE_TYPE_POS	8
++#define SCMI_MESSAGE_HEADER_PROTOCOL_ID_POS		10
++#define SCMI_MESSAGE_HEADER_TOKEN_POS			18
++
++#define SCMI_NOTIFY_RECV_LEN					20
++#define SCMI_PAYLOAD_OFFSET						7
++
++#define SCMI_MESSAGE_HEADER_MESSAGE_ID_MASK \
++			((0xFF) << SCMI_MESSAGE_HEADER_MESSAGE_ID_POS)
++#define SCMI_MESSAGE_HEADER_MESSAGE_TYPE_MASK \
++			((0x3) << SCMI_MESSAGE_HEADER_MESSAGE_TYPE_POS)
++#define SCMI_MESSAGE_HEADER_PROTOCOL_ID_MASK \
++			((0xFF)  << SCMI_MESSAGE_HEADER_PROTOCOL_ID_POS)
++#define SCMI_MESSAGE_HEADER_TOKEN_MASK  \
++			((0x3FF) << SCMI_MESSAGE_HEADER_TOKEN_POS)
++
++/* MISC */
++#define SSPM_MBOX_NUM		(2)
++/* Last mailbox's doorbell words (MBOX_IN_SET/MBOX_OUT_CLR) must fit the window. */
++#define SSPM_MBOX_MMIO_SPAN	(((SSPM_MBOX_NUM - 1) * 0x10000) + 0x1008)
++#define SSPM_CI_SET_ID		(0)
++#define SSPM_CI_GET_ID		(1)
++
++#define SSPM_CI_MAGIC		(0x01)
++
++/* 10000 iterations × mdelay(1) = 10 seconds max wait for SSPM firmware ack */
++#define SSPM_CI_MAX_POLL_COUNT	(10000)
++
++#define IRQ_NAME_LEN		(32)
++
++enum scmi_tinysys_protocol_cmd {
++	TINYSYS_COMMON_SET = 0x3,
++	TINYSYS_COMMON_GET = 0x4,
++	TINYSYS_POWER_STATE_NOTIFY = 0x5,
++	TINYSYS_SLBC_CTRL = 0x6,
++};
++
++enum scmi_mtk_protocol {
++	SCMI_PROTOCOL_TINYSYS = 0x80,
++};
++
++enum scmi_message_type {
++	SCMI_MESSAGE_TYPE_COMMAND = 0,
++	SCMI_MESSAGE_TYPE_DELAYED_RESPONSE = 2,
++	SCMI_MESSAGE_TYPE_NOTIFICATION = 3,
++};
++
++struct scmi_tinysys_common_set_state {
++	u32 reserv;
++	u32 feature_id;
++	u32 p1;
++	u32 p2;
++	u32 p3;
++	u32 p4;
++	u32 p5;
++};
++
++struct scmi_msg_t {
++	u32 reserved0;
++	u32 status;
++	u64 reserved1;
++	u32 flags;
++	u32 length;
++	u32 message_header;
++	u32 payload[7];
++};
++
++struct ap_data {
++	unsigned int irq_mbox[SSPM_MBOX_NUM];
++	char irq_name[SSPM_MBOX_NUM][IRQ_NAME_LEN];
++};
++
++static void __iomem *sspm_mbox_iomap;
++
++static struct ap_data apmcu = {
++	.irq_mbox = {SSPM_CI_SET_ID,
++				SSPM_CI_GET_ID},
++	.irq_name = {"SSPM_CI_SET",
++				"SSPM_CI_GET"},
++};
++
++static struct device *__dev;
++static DEFINE_MUTEX(_hw_rsc);
++/*
++ * SET completion state, all under _hw_rsc except for the handler's reads
++ * and its single store to _hw_ack.
++ *
++ * _inflight_hdr is the SCMI header of the command currently waiting for
++ * its ack (0 while nothing is in flight or after a timeout, which no reply
++ * header can equal). The SET mailbox handler reads the reply header back
++ * from the slot and completes the wait only when message id, protocol and
++ * token match it, so a late ack from a timed-out transaction cannot be
++ * consumed by the next command.
++ */
++static int _hw_ack;
++static u32 _inflight_hdr;
++/* Set once a reply echoed our token; until then a token-0 echo is accepted. */
++static bool _token_echo_seen;
++static unsigned int _stale_acks;
++/*
++ * Set by a SET timeout: the next sspm_ci_set() first gives the late reply a
++ * bounded window to arrive (and be dropped as stale) before it rewrites the
++ * shared slot and publishes a new header. Without this, a firmware that does
++ * not echo tokens could have that late reply complete the next command, and
++ * a late interrupt could read the next command's header back from the slot.
++ */
++static bool _drain_needed;
++#define SSPM_CI_DRAIN_MS	100
++
++/*
++ * Per-transaction sequence number placed in the SCMI message header token
++ * field. Incremented under _hw_rsc for every sspm_ci_set() so consecutive
++ * transactions carry distinct tokens (a hardcoded 0 made all messages
++ * indistinguishable). Packed as a u8 into the header token field. Token 0
++ * is never sent: a reply carrying token 0 is then unambiguously a firmware
++ * that does not echo the sender's token, see sspm_ci_ack_matches().
++ */
++static u8 _scmi_token = 1;
++
++static u8 sspm_ci_next_token(void)
++{
++	u8 token = _scmi_token++;
++
++	if (!_scmi_token)
++		_scmi_token = 1;
++	return token;
++}
++
++static void sspm_ci_clear_globals(void *data)
++{
++	mutex_lock(&_hw_rsc);
++	sspm_mbox_iomap = NULL;
++	__dev = NULL;
++	mutex_unlock(&_hw_rsc);
++	WRITE_ONCE(_inflight_hdr, 0);
++	_token_echo_seen = false;
++	_stale_acks = 0;
++	_drain_needed = false;
++	_scmi_token = 1;
++}
++
++/*
++ * After a timed-out SET, wait a bounded time for its late reply so the
++ * handler drops it as stale (nothing is in flight) before the slot is reused.
++ * Called with _hw_rsc held. Returns early as soon as a stale ack was seen.
++ */
++static void sspm_ci_drain_late_ack(void)
++{
++	unsigned int stale = READ_ONCE(_stale_acks);
++	unsigned int ms;
++
++	if (!_drain_needed)
++		return;
++	_drain_needed = false;
++
++	for (ms = 0; ms < SSPM_CI_DRAIN_MS; ms++) {
++		if (READ_ONCE(_stale_acks) != stale) {
++			dev_dbg(__dev, "late SET ack drained after %u ms\n", ms);
++			return;
++		}
++		mdelay(1);
++	}
++}
++
++static ssize_t sspm_alive_show(struct device *kobj,
++	struct device_attribute *attr, char *buf)
++{
++	int ret;
++
++	ret = sspm_ci_set(7,
++		0xDEAD, 0, 0, 0, 0);
++
++	return snprintf(buf, PAGE_SIZE, "%s\n",	ret ? "Dead" : "Alive");
++}
++DEVICE_ATTR_RO(sspm_alive);
++
++static uint32_t pack_message_header(u8 message_id, u8 message_type, u8 protocol_id, u8 token)
++{
++	return ((((message_id) << SCMI_MESSAGE_HEADER_MESSAGE_ID_POS) &
++		SCMI_MESSAGE_HEADER_MESSAGE_ID_MASK) |
++		(((message_type) << SCMI_MESSAGE_HEADER_MESSAGE_TYPE_POS) &
++			SCMI_MESSAGE_HEADER_MESSAGE_TYPE_MASK) |
++		(((protocol_id) << SCMI_MESSAGE_HEADER_PROTOCOL_ID_POS) &
++			SCMI_MESSAGE_HEADER_PROTOCOL_ID_MASK) |
++		(((token) << SCMI_MESSAGE_HEADER_TOKEN_POS) &
++			SCMI_MESSAGE_HEADER_TOKEN_MASK));
++}
++
++/**
++ * sspm_ci_set() - send one TINYSYS SET command to the SSPM and wait for its ack
++ * @feature_id: firmware feature the command addresses
++ * @p1: first payload word (typically the device id)
++ * @p2: second payload word (typically the composite action word)
++ * @p3: third payload word
++ * @p4: fourth payload word
++ * @p5: fifth payload word
++ *
++ * Return:
++ * * 0 - the firmware acknowledged the command.
++ * * -ENODEV - the mailbox is not mapped (no SSPM on this platform).
++ * * -EBUSY - the mailbox never became free, the command was NOT written and
++ *   nothing was sent; the caller's power state is unchanged and it may retry
++ *   or keep its current state.
++ * * -ETIMEDOUT - the command WAS written and the doorbell rung, but no ack
++ *   arrived in time; the firmware may still complete it, so the outcome is
++ *   unknown. A late ack is drained before the next command.
++ */
++int sspm_ci_set(u32 feature_id,
++	u32 p1, u32 p2, u32 p3, u32 p4, u32 p5)
++{
++	struct scmi_msg_t scmi_tx = {};
++	u8 protocol_id, message_type;
++	u8 token, message_id;
++	u32 message_header;
++	u32 count = 0;
++
++	if (!sspm_mbox_iomap)
++		return -ENODEV;
++
++	scmi_tx.payload[0] = 0;
++	scmi_tx.payload[1] = feature_id;
++	scmi_tx.payload[2] = p1;
++	scmi_tx.payload[3] = p2;
++	scmi_tx.payload[4] = p3;
++	scmi_tx.payload[5] = p4;
++	scmi_tx.payload[6] = p5;
++	scmi_tx.length = sizeof(struct scmi_tinysys_common_set_state) + sizeof(message_header);
++	message_id = TINYSYS_COMMON_SET;
++	protocol_id = SCMI_PROTOCOL_TINYSYS;
++	message_type = SCMI_MESSAGE_TYPE_COMMAND;
++	scmi_tx.status = 0;
++	scmi_tx.flags = 0x1;
++
++	mutex_lock(&_hw_rsc);
++
++	if (!sspm_mbox_iomap) {
++		mutex_unlock(&_hw_rsc);
++		return -ENODEV;
++	}
++
++	/*
++	 * Assign a fresh sequence token per transaction (under _hw_rsc so the
++	 * counter is not raced). Distinct tokens let firmware/response tracing
++	 * tell consecutive commands apart; the previous hardcoded 0 did not.
++	 */
++	token = sspm_ci_next_token();
++	message_header = pack_message_header(message_id, message_type,
++					     protocol_id, token);
++	scmi_tx.message_header = message_header;
++	sspm_ci_drain_late_ack();
++	while (readl((void __iomem *)MBOX_IN_SET(SSPM_CI_SET_ID))) {
++		count++;
++		if (count > SSPM_CI_MAX_POLL_COUNT) {
++			mutex_unlock(&_hw_rsc);
++			/*
++			 * Nothing was written or sent: distinct from the ack
++			 * timeout below so callers can tell "not submitted"
++			 * (state unchanged, safe to retry) from "completion
++			 * unknown".
++			 */
++			dev_err(__dev, "scmi mailbox busy, command not submitted\n");
++			return -EBUSY;
++		}
++		mdelay(1);
++	}
++	memcpy_toio(MBOX_BOX(SSPM_CI_SET_ID, 0x0), &scmi_tx, sizeof(scmi_tx));
++	/*
++	 * Clear any stale ack a previous timed-out transaction may have left
++	 * behind (e.g. a late IRQ that set _hw_ack after that call returned),
++	 * immediately before triggering this send so the ack wait below cannot
++	 * complete prematurely. Clearing here rather than before the (up-to-10s)
++	 * mailbox-free poll above narrows the window in which a late ack from a
++	 * timed-out transaction could be mistaken for this one to just the send
++	 * trigger; the handler then matches the echoed reply header against
++	 * _inflight_hdr, so a stale ack cannot complete this wait.
++	 */
++	WRITE_ONCE(_hw_ack, 0);
++	/*
++	 * Publish the header the handler must see echoed before ringing the
++	 * doorbell, so the completion is tied to this transaction only.
++	 */
++	WRITE_ONCE(_inflight_hdr, message_header);
++	writel(SSPM_CI_MAGIC, (void __iomem *)MBOX_IN_SET(SSPM_CI_SET_ID));
++	/* Wait sspm-side ack. */
++	count = 0;
++	while (READ_ONCE(_hw_ack) == 0) {
++		count++;
++		if (count > SSPM_CI_MAX_POLL_COUNT) {
++			/*
++			 * Nothing in flight any more: a reply that arrives late
++			 * for this header is dropped by the handler as stale
++			 * instead of completing the next command.
++			 */
++			WRITE_ONCE(_inflight_hdr, 0);
++			_drain_needed = true;
++			mutex_unlock(&_hw_rsc);
++			dev_err(__dev, "scmi ack timeout (hdr %#x), completion unknown\n",
++				message_header);
++			return -ETIMEDOUT;
++		}
++		mdelay(1);
++	};
++	WRITE_ONCE(_hw_ack, 0);
++	WRITE_ONCE(_inflight_hdr, 0);
++	mutex_unlock(&_hw_rsc);
++
++	dev_dbg(__dev, "[%s] fid:%u p1:%u p2:%u p3:%u p4:%u p5:%u\n",
++			__func__, feature_id, p1, p2, p3, p4, p5);
++	return 0;
++}
++EXPORT_SYMBOL(sspm_ci_set);
++
++/*
++ * sspm_ci_available() - whether the SSPM mailbox is bound
++ *
++ * False until sspm_ci_probe() has mapped the mailbox, and on platforms whose
++ * firmware does not describe an SSPM device at all. Lets Power Wrap
++ * consumers tell "no transport" apart from a rejected command.
++ */
++bool sspm_ci_available(void)
++{
++	return READ_ONCE(sspm_mbox_iomap) != NULL;
++}
++EXPORT_SYMBOL_GPL(sspm_ci_available);
++
++#define SCMI_MESSAGE_HEADER_CORRELATE_MASK \
++	(SCMI_MESSAGE_HEADER_MESSAGE_ID_MASK | \
++	 SCMI_MESSAGE_HEADER_PROTOCOL_ID_MASK | \
++	 SCMI_MESSAGE_HEADER_TOKEN_MASK)
++
++/* Reply header lives at the same slot offset as the command header. */
++#define MBOX_MSG_HDR_OFS	(offsetof(struct scmi_msg_t, message_header))
++
++/*
++ * Decide whether the reply header read back from the SET mailbox completes
++ * the command in flight. Message id, protocol and token must all match.
++ * Firmware that does not echo the token (legacy, always replies with token
++ * 0) is tolerated until the first real token echo is seen; after that a
++ * mismatch is a stale ack. Because the sender never uses token 0, only a
++ * match on a nonzero token counts as evidence of echo: a token-0 reply can
++ * never take the exact-match branch, so a no-echo firmware stays on the
++ * compatibility path for every transaction instead of only the first.
++ */
++static bool sspm_ci_ack_matches(u32 reply_hdr, u32 expect_hdr)
++{
++	u32 m = SCMI_MESSAGE_HEADER_CORRELATE_MASK;
++
++	if (!expect_hdr)
++		return false;
++	if ((reply_hdr & m) == (expect_hdr & m)) {
++		if (expect_hdr & SCMI_MESSAGE_HEADER_TOKEN_MASK)
++			_token_echo_seen = true;
++		return true;
++	}
++	if (!_token_echo_seen &&
++	    !(reply_hdr & SCMI_MESSAGE_HEADER_TOKEN_MASK) &&
++	    (reply_hdr & (m & ~SCMI_MESSAGE_HEADER_TOKEN_MASK)) ==
++	    (expect_hdr & (m & ~SCMI_MESSAGE_HEADER_TOKEN_MASK))) {
++		dev_info_once(__dev,
++			      "firmware does not echo the SCMI token; ack correlation limited to message id and protocol\n");
++		return true;
++	}
++	return false;
++}
++
++static irqreturn_t _mbox_handler_(int irq, void *data)
++{
++	unsigned int id = *((unsigned int *)data);
++	u32 reply_hdr = 0, expect_hdr = 0;
++
++	if (id == SSPM_CI_SET_ID) {
++		/* Read the echoed header before the slot is handed back. */
++		reply_hdr = readl((void __iomem *)MBOX_BOX(id, MBOX_MSG_HDR_OFS));
++		expect_hdr = READ_ONCE(_inflight_hdr);
++	}
++
++	writel(SSPM_CI_MAGIC, (void __iomem *)MBOX_OUT_CLR(id));
++	/*
++	 * The word at +0x4 is the mailbox ownership (mem_free) flag of the
++	 * vendor transport, not an SCMI return status: TINYSYS SET carries no
++	 * status word and the reference driver clears this flag the same way
++	 * to hand the slot back to the sender. Firmware results, where a
++	 * command has any, are returned in the reply payload of GET.
++	 */
++	writel(0x0, (void __iomem *)MBOX_BOX(id, 0x4));
++
++	/*
++	 * Only the SET mailbox completes an sspm_ci_set() ack wait. The GET
++	 * mailbox shares this handler but carries unsolicited firmware
++	 * notifications; acking on it would let a GET interrupt complete an
++	 * in-flight SET transaction early (before firmware consumed the SET
++	 * message), so the ack is gated to the SET id.
++	 */
++	if (id == SSPM_CI_SET_ID) {
++		if (sspm_ci_ack_matches(reply_hdr, expect_hdr)) {
++			WRITE_ONCE(_hw_ack, 1);
++		} else {
++			WRITE_ONCE(_stale_acks, _stale_acks + 1);
++			dev_dbg(__dev, "stale SET ack dropped: reply hdr %#x, in flight %#x (%u total)\n",
++				reply_hdr, expect_hdr, _stale_acks);
++		}
++	}
++
++	return IRQ_HANDLED;
++}
++
++static int sspm_ci_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	void __iomem *base;
++	int id = 0, irq = 0, ret = 0;
++	struct ap_data *data = &apmcu;
++	struct resource *res;
++
++	/*
++	 * Use devm_ioremap() rather than devm_platform_ioremap_resource():
++	 * the latter reserves the region via request_mem_region(), which fails
++	 * with -EBUSY here because the ACPI core has already claimed the _CRS
++	 * memory resource (see /proc/iomem "NVDA8400:00"). devm_ioremap() maps
++	 * without exclusive reservation while still being devres-managed.
++	 */
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	if (!res)
++		return -ENODEV;
++	if (resource_size(res) < SSPM_MBOX_MMIO_SPAN)
++		return dev_err_probe(dev, -EINVAL,
++				     "mailbox window too small (%pa, need %#x)\n",
++				     &res->end, SSPM_MBOX_MMIO_SPAN);
++	base = devm_ioremap(dev, res->start, resource_size(res));
++	if (!base)
++		return -ENOMEM;
++
++	/*
++	 * The mailbox state is a single instance by design (one SSPM per
++	 * SoC); refuse a second matching device instead of letting it take
++	 * over the mapping while the first one's interrupts are live.
++	 */
++	mutex_lock(&_hw_rsc);
++	if (sspm_mbox_iomap) {
++		mutex_unlock(&_hw_rsc);
++		return dev_err_probe(dev, -EBUSY,
++				     "SSPM mailbox already bound to %s\n",
++				     dev_name(__dev));
++	}
++	sspm_mbox_iomap = base;
++	__dev = dev;
++	mutex_unlock(&_hw_rsc);
++
++	ret = devm_add_action_or_reset(dev, sspm_ci_clear_globals, NULL);
++	if (ret)
++		return ret;
++
++	for (id = 0; id < SSPM_MBOX_NUM; id++) {
++		/* Get mbox device information. */
++		irq = platform_get_irq(pdev, data->irq_mbox[id]);
++		if (irq < 0) {
++			dev_err(dev, "platform_get_irq(%d) fail.\n", id);
++			return irq;
++		}
++
++		/* Register mbox handler. */
++		ret = devm_request_irq(dev, irq, _mbox_handler_,
++			IRQF_TRIGGER_NONE | IRQF_NO_SUSPEND, data->irq_name[id],
++			&data->irq_mbox[id]);
++		if (ret) {
++			dev_err(dev, "request_irq(%s) fail=%d.\n", data->irq_name[id], ret);
++			return ret;
++		}
++		dev_info(dev, "%s IRQ = %d.\n", data->irq_name[id], irq);
++	}
++
++	return 0;
++}
++
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 14, 0)
++static void sspm_ci_remove(struct platform_device *pdev)
++#else
++static int sspm_ci_remove(struct platform_device *pdev)
++#endif
++{
++	/*
++	 * Resources are devm-managed. Probe registration order makes teardown:
++	 * IRQs -> clear globals -> unmap MMIO.
++	 */
++#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 14, 0)
++	return 0;
++#endif
++}
++
++static const struct acpi_device_id sspm_ci_acpi_match[] = {
++	{"MTKW8400", 0, 0, 0},
++	{"NVDA8400", 0, 0, 0},
++	{},
++};
++MODULE_DEVICE_TABLE(acpi, sspm_ci_acpi_match);
++
++static struct platform_driver sspm_ci_driver = {
++	.probe = sspm_ci_probe,
++	.remove = sspm_ci_remove,
++	.driver = {
++		.name = "SSPM_CI",
++		.acpi_match_table = ACPI_PTR(sspm_ci_acpi_match),
++	},
++};
++
++static int __init sspm_ci_init(void)
++{
++	return platform_driver_register(&sspm_ci_driver);
++}
++
++subsys_initcall(sspm_ci_init);
++
++MODULE_DESCRIPTION("MediaTek SSPM control interface driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/soc/mediatek/sspm_ci/sspm_ci.h b/drivers/soc/mediatek/sspm_ci/sspm_ci.h
+new file mode 100644
+index 000000000..3c29be29b
+--- /dev/null
++++ b/drivers/soc/mediatek/sspm_ci/sspm_ci.h
+@@ -0,0 +1,19 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Copyright (C) 2026 MediaTek Inc.
++ *
++ * MediaTek SSPM control interface driver
++ */
++
++#ifndef _SSPM_CI_H_
++#define _SSPM_CI_H_
++
++/*
++ * Returns 0 on ack, -ENODEV without a mailbox, -EBUSY if the command could not
++ * be submitted (nothing sent, caller state unchanged), -ETIMEDOUT if it was
++ * sent but not acknowledged in time (completion unknown).
++ */
++int sspm_ci_set(u32 feature_id,
++	u32 p1, u32 p2, u32 p3, u32 p4, u32 p5);
++bool sspm_ci_available(void);
++#endif /* _SSPM_CI_H_ */
+diff --git a/drivers/usb/host/Kconfig b/drivers/usb/host/Kconfig
+index 10cff12a3..b19e4864e 100644
+--- a/drivers/usb/host/Kconfig
++++ b/drivers/usb/host/Kconfig
+@@ -83,6 +83,17 @@ config USB_XHCI_MTK
+ 	  found in MediaTek SoCs.
+ 	  If unsure, say N.
+ 
++config USB_XHCI_MTK_V2
++	tristate "xHCI support for MediaTek MT8901 SoC"
++	depends on ACPI
++	depends on MTK_POWER_WRAP
++	depends on ARM64 || COMPILE_TEST
++	select USB_XHCI_PLATFORM
++	default y
++	help
++	  Say 'Y' to enable the support for the xHCI host controller
++	  for the MT8901 SoC.
++
+ config USB_XHCI_MVEBU
+ 	tristate "xHCI support for Marvell Armada 375/38x/37xx"
+ 	select USB_XHCI_PLATFORM
+diff --git a/drivers/usb/host/Makefile b/drivers/usb/host/Makefile
+index 174580c12..27e28730c 100644
+--- a/drivers/usb/host/Makefile
++++ b/drivers/usb/host/Makefile
+@@ -22,6 +22,11 @@ endif
+ xhci-mtk-hcd-y := xhci-mtk.o xhci-mtk-sch.o
+ 
+ xhci-plat-hcd-y := xhci-plat.o
++
++ifneq ($(CONFIG_USB_XHCI_MTK_V2), )
++	xhci-plat-hcd-y		+= xhci-mtk-v2.o
++endif
++
+ ifneq ($(CONFIG_USB_XHCI_MVEBU), )
+ 	xhci-plat-hcd-y		+= xhci-mvebu.o
+ endif
+diff --git a/drivers/usb/host/xhci-ext-caps.h b/drivers/usb/host/xhci-ext-caps.h
+index 67ecf7320..1c3d6df0d 100644
+--- a/drivers/usb/host/xhci-ext-caps.h
++++ b/drivers/usb/host/xhci-ext-caps.h
+@@ -8,6 +8,9 @@
+  * Some code borrowed from the Linux EHCI driver.
+  */
+ 
++#ifndef __XHCI_EXT_CAPS_H
++#define __XHCI_EXT_CAPS_H
++
+ /* HC should halt within 16 ms, but use 32 ms as some hosts take longer */
+ #define XHCI_MAX_HALT_USEC	(32 * 1000)
+ /* HC not running - set to 1 when run/stop bit is cleared. */
+@@ -155,3 +158,4 @@ static inline int xhci_find_next_ext_cap(void __iomem *base, u32 start, int id)
+ 
+ 	return 0;
+ }
++#endif /* __XHCI_EXT_CAPS_H */
+diff --git a/drivers/usb/host/xhci-hub.c b/drivers/usb/host/xhci-hub.c
+index 55430b673..b2517e175 100644
+--- a/drivers/usb/host/xhci-hub.c
++++ b/drivers/usb/host/xhci-hub.c
+@@ -1209,6 +1209,12 @@ int xhci_hub_control(struct usb_hcd *hcd, u16 typeReq, u16 wValue,
+ 	bus_state = &rhub->bus_state;
+ 
+ 	spin_lock_irqsave(&xhci->lock, flags);
++	if (unlikely(!HCD_HW_ACCESSIBLE(hcd) ||
++		     xhci->xhc_state & XHCI_STATE_DYING)) {
++		spin_unlock_irqrestore(&xhci->lock, flags);
++		return -ESHUTDOWN;
++	}
++
+ 	switch (typeReq) {
+ 	case GetHubStatus:
+ 		/* No power source, over-current reported per port */
+@@ -1272,6 +1278,17 @@ int xhci_hub_control(struct usb_hcd *hcd, u16 typeReq, u16 wValue,
+ 			}
+ 			port_li = readl(&port->port_reg->portli);
+ 			status = xhci_get_ext_port_status(portsc, port_li);
++
++			/*
++			 * In MT8901 USB host controller, the lane count can be wrongly set
++			 * to 2 instead of 1 for USB Gen2x1 devices due to a HW Bug. As a SW
++			 * WAR, check if port speed is 0x5 (SuperSpeedPlus Gen2x1) in
++			 * PORTSC register and update the lane count as 1.
++			 */
++			if ((xhci->quirks & XHCI_NVIDIA_MT8901_HOST) &&
++			    DEV_SUPERSPEEDPLUS(portsc))
++				status &= ~0xff00;
++
+ 			put_unaligned_le32(status, &buf[4]);
+ 		}
+ 		break;
+@@ -1641,6 +1658,11 @@ int xhci_hub_status_data(struct usb_hcd *hcd, char *buf)
+ 	 * a non-zero value even if there are no status changes.
+ 	 */
+ 	spin_lock_irqsave(&xhci->lock, flags);
++	if (unlikely(!HCD_HW_ACCESSIBLE(hcd) ||
++		     xhci->xhc_state & XHCI_STATE_DYING)) {
++		spin_unlock_irqrestore(&xhci->lock, flags);
++		return 0;
++	}
+ 
+ 	status = bus_state->resuming_ports;
+ 
+diff --git a/drivers/usb/host/xhci-mem.c b/drivers/usb/host/xhci-mem.c
+index 75577f441..7301f5a1e 100644
+--- a/drivers/usb/host/xhci-mem.c
++++ b/drivers/usb/host/xhci-mem.c
+@@ -1835,7 +1835,7 @@ xhci_remove_interrupter(struct xhci_hcd *xhci, struct xhci_interrupter *ir)
+ 	 * low or high 32 bits of ERSTBA immediately causes the controller to
+ 	 * dereference the partially cleared 64 bit address, causing IOMMU error.
+ 	 */
+-	if (ir->ir_set) {
++	if (ir->ir_set && HCD_HW_ACCESSIBLE(xhci_to_hcd(xhci))) {
+ 		tmp = readl(&ir->ir_set->erst_size);
+ 		tmp &= ~ERST_SIZE_MASK;
+ 		writel(tmp, &ir->ir_set->erst_size);
+diff --git a/drivers/usb/host/xhci-mtk-v2.c b/drivers/usb/host/xhci-mtk-v2.c
+new file mode 100644
+index 000000000..c2f108184
+--- /dev/null
++++ b/drivers/usb/host/xhci-mtk-v2.c
+@@ -0,0 +1,1031 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Copyright (c) 2026 MediaTek Inc.
++ *
++ * Author: Chunfeng Yun <chunfeng.yun@mediatek.com>
++ */
++
++#include <linux/errno.h>
++#include <linux/io.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/soc/mediatek/mtk-pwrap.h>
++
++#include <linux/usb.h>
++#include <linux/usb/hcd.h>
++
++#include "xhci.h"
++#include "xhci-plat.h"
++#include "xhci-mtk-v2.h"
++
++/* IPPC (IP Port Control) registers */
++#define IPPC_IP_PW_CTRL0			0x00
++#define CTRL0_IP_SW_RST				BIT(0)
++
++#define IPPC_IP_PW_CTRL1			0x04
++#define CTRL1_IP_HOST_PDN			BIT(0)
++
++#define IPPC_IP_PW_CTRL2			0x08
++/* U3D_SSUSB_IP_PW_CTRL2 */
++#define CTRL2_IP_DEV_PDN			BIT(0)
++
++#define IPPC_IP_PW_STS1				0x10
++#define STS1_SYSPLL_STABLE			BIT(0)
++#define STS1_REF_RST				BIT(8)
++#define STS1_SYS125_RST				BIT(10)
++#define STS1_XHCI_RST				BIT(11)
++#define STS1_U3_MAC_RST				BIT(16)
++#define U3_MAC3_CSR_PLL_STB			(STS1_SYSPLL_STABLE | STS1_U3_MAC_RST)
++#define U3_MAC2_CSR_PLL_STB			(STS1_SYSPLL_STABLE | STS1_SYS125_RST)
++#define STS1_IP_SLEEP				BIT(30)
++
++#define IPPC_IP_XHCI_CAP			0x24
++#define CAP_U3_PORT_NUM(p)			((p) & 0xff)
++#define CAP_U2_PORT_NUM(p)			(((p) >> 8) & 0xff)
++
++#define IPPC_U3_CTRL_P0				0x30
++#define CTRL_U3_PORT_DIS			BIT(0)
++#define CTRL_U3_PORT_PDN			BIT(1)
++#define CTRL_U3_PORT_HOST_SEL			BIT(2)
++#define CTRL_U3_PORT_SS_GEN2			BIT(9)
++#define CTRL_U3_PORT_SS_2LANE			BIT(10)
++
++#define IPPC_U2_CTRL_P0				0x50
++#define IPPC_U2_CTRL_P1				0x58
++#define CTRL_U2_PORT_DIS			BIT(0)
++#define CTRL_U2_PORT_PDN			BIT(1)
++#define CTRL_U2_PORT_HOST_SEL			BIT(2)
++
++#define IPPC_CSR_CK_CTRL			0x88
++#define CK_CSR_BUS_CK_GATE_EN			BIT(0)
++#define CK_PHY_BUS_CK_GATE_EN			BIT(1)
++
++/* Test Bank */
++#define XHCI_VTIO_TEST_BASE			0
++
++#define TEST_HSRAM_DBGCTL			(XHCI_VTIO_TEST_BASE + 0x00)
++#define THDC_SRAM_DBG_EN			BIT(0)
++#define THDC_SRAM_DBG_WP			BIT(1)
++
++#define TEST_HSRAM_DBGMODE			(XHCI_VTIO_TEST_BASE + 0x04)
++#define THDM_SRAM_DM_EP_SLOT			BIT(3)
++
++#define TEST_HSRAM_DBGSEL			(XHCI_VTIO_TEST_BASE + 0x08)
++#define THDS_SRAM_DS_EP_SLOT			BIT(3)
++
++#define TEST_HSRAM_DBGADR			(XHCI_VTIO_TEST_BASE + 0x0C)
++#define THDA_SRAM_DWSEL_MSK			GENMASK(2, 0)
++#define THDA_SRAM_DWSEL_VAL(x)			((x) & THDA_SRAM_DWSEL_MSK)
++#define THDA_DWSEL_32B_TO_64B			1
++#define THDA_SRAM_ADDR_MSK			GENMASK(16, 3)
++#define THDA_SRAM_ADDR_VAL(x)			(((x) << 3) & THDA_SRAM_ADDR_MSK)
++
++#define TEST_HSRAM_DBGDR			(XHCI_VTIO_TEST_BASE + 0x10)
++
++#define TEST_XACT3_CFG				(XHCI_VTIO_TEST_BASE + 0x48)
++#define TXC_TX_TMOUT_MSK			GENMASK(7, 0)
++#define TXC_TX_TMOUT_VAL(x)			((x) & TXC_TX_TMOUT_MSK)
++#define TXC_TX_TMOUT_VAL_DFT			0x40
++
++#define TEST_HSCH_CFG1				(XHCI_VTIO_TEST_BASE + 0x60)
++#define THC1_PORT_IDLE_WITH_ISO			BIT(0)
++#define THC1_BURST_TD_OFF			BIT(2)
++#define THC1_OUT_NUMP_REF			BIT(4)
++#define THC1_SCH3_INT_PING_TD_CHK		BIT(12)
++#define THC1_PORT_IDLE_WITH_INT			BIT(13)
++
++#define TEST_CMD_CFG				(XHCI_VTIO_TEST_BASE + 0x64)
++#define TCC_PARAM_ERR_CHK_DIS			BIT(0)
++
++#define TEST_EP_CFG				(XHCI_VTIO_TEST_BASE + 0x68)
++#define TEC_STOP_EP_OPT				BIT(2)
++
++#define TEST_TRBQ_CFG				(XHCI_VTIO_TEST_BASE + 0x70)
++#define TTC_TRB_ERR_CHK_DIS			BIT(0)
++
++#define TEST_RST_CTRL0				(XHCI_VTIO_TEST_BASE + 0xB0)
++#define TRC_HCRST_RXDETECT_EN			BIT(7)
++
++#define TEST_SCH_CFG5				(XHCI_VTIO_TEST_BASE + 0x114)
++#define TSC5_OH_FS_INT_IN_MSK			GENMASK(7, 0)
++#define TSC5_OH_FS_INT_IN_VAL(x)		((x) & TSC5_OH_FS_INT_IN_MSK)
++#define TSC5_OH_FS_INT_OUT_MSK			GENMASK(15, 8)
++#define TSC5_OH_FS_INT_OUT_VAL(x)		(((x) << 8) & TSC5_OH_FS_INT_OUT_MSK)
++#define TSC5_OH_FS_INT_DFT				0xA
++#define TSC5_OH_FS_ISO_IN_MSK			GENMASK(23, 16)
++#define TSC5_OH_FS_ISO_IN_VAL(x)		(((x) << 16) & TSC5_OH_FS_ISO_IN_MSK)
++#define TSC5_OH_FS_ISO_OUT_MSK			GENMASK(31, 24)
++#define TSC5_OH_FS_ISO_OUT_VAL(x)		(((x) << 24) & TSC5_OH_FS_ISO_OUT_MSK)
++#define TSC5_OH_FS_ISO_DFT			0x8
++
++#define TEST_SCH_CFG6				(XHCI_VTIO_TEST_BASE + 0x118)
++#define TSC6_OH_LS_INT_IN_MSK			GENMASK(7, 0)
++#define TSC6_OH_LS_INT_IN_VAL(x)		((x) & TSC6_OH_LS_INT_IN_MSK)
++#define TSC6_OH_LS_INT_OUT_MSK			GENMASK(15, 8)
++#define TSC6_OH_LS_INT_OUT_VAL(x)		(((x) << 8) & TSC6_OH_LS_INT_OUT_MSK)
++#define TSC6_OH_LS_INT_DFT			0xA
++
++#define IPPC_U3_CTRL(p)				(IPPC_U3_CTRL_P0 + ((p) << 3))
++#define IPPC_U2_CTRL(p)				(IPPC_U2_CTRL_P0 + ((p) << 3))
++
++#define SPHY_U3_BASE_OFFSET			0x3000
++#define SPHY_PORT_BANKS_SIZE			0x4000
++
++/* S-PHY sub-banks offset base address */
++/* u2 phy banks */
++#define SPHY_U2_MISC				0x000
++#define SPHY_U2_FREQ				0x100
++#define SPHY_U2_COM				0x300
++
++/* u3/pcie phy banks */
++#define SPHY_U3_DIG_GLB				0x000
++#define SPHY_U3_PHYA_GLB			0x100
++/* u3 phy banks, ln0/1 */
++#define SPHY_LN0_OFFSET				0x400
++#define SPHY_LN_BANKS_SIZE			0x600
++/* ln0/1 banks */
++#define SPHY_LN_DIG_TOP				0x000
++#define SPHY_LN_DIG_TX0				0x100
++#define SPHY_LN_DIG_RX0				0x200
++#define SPHY_LN_DIG_DAIF			0x300
++#define SPHY_LN_PHYA				0x400
++#define SPHY_LN_FEDIG				0x500
++
++#define U2P_MISC_REG1				(SPHY_U2_MISC + 0x04)
++#define MR1_RG_EFUSE_AUTO_LOAD_DIS		BIT(6)
++
++#define U2P_USBPHYACR0				(SPHY_U2_COM + 0x000)
++#define PA0_RG_U2_INTR_EN			BIT(5)
++
++#define U2P_USBPHYACR2				(SPHY_U2_COM + 0x008)
++#define PA2_RG_U2_CLKREF_REV1_MSK		GENMASK(15, 8)
++#define PA2_RG_U2_CLKREF_REV1_VAL(x)		((0xff & (x)) << 8)
++#define PA2_RG_U2_CLKREF_DFT			PA2_RG_U2_CLKREF_REV1_VAL(0x32)
++
++#define U2P_USBPHYACR5				(SPHY_U2_COM + 0x014)
++#define PA5_RG_U2_HSTX_SRCTRL_MSK		GENMASK(14, 12)
++#define PA5_RG_U2_HSTX_SRCTRL_VAL(x)		((0x7 & (x)) << 12)
++#define PA5_RG_U2_DE_EMPHASIS_MSK		GENMASK(9, 8)
++#define PA5_RG_U2_DE_EMPHASIS(x)		((0x3 & (x)) << 8)
++
++#define U2P_USBPHYACR6				(SPHY_U2_COM + 0x018)
++#define PA6_RG_U2_BC11_SW_EN			BIT(23)
++#define PA6_RG_U2_OTG_VBUSCMP_EN		BIT(20)
++#define PA6_RG_U2_DISCTH_MSK			GENMASK(7, 4)
++#define PA6_RG_U2_DISCTH_VAL(x)			((0xf & (x)) << 4)
++#define PA6_RG_U2_SQTH_MSK			GENMASK(3, 0)
++#define PA6_RG_U2_SQTH_VAL(x)			(0xf & (x))
++
++#define U2P_U2PHYACR4				(SPHY_U2_COM + 0x020)
++#define P2C_RG_U2_GPIO_CTL			BIT(9)
++#define P2C_RG_U2_GPIO_MODE			BIT(8)
++#define P2C_U2_GPIO_CTR_MSK			(P2C_RG_U2_GPIO_CTL | P2C_RG_U2_GPIO_MODE)
++
++#define U2P_U2PHYACR5				(SPHY_U2_COM + 0x050)
++#define PA5_RG_LDO_VREF_SEL_MSK			GENMASK(2, 0)
++#define PA5_RG_LDO_VREF_SEL_VAL(x)		((0x7 & (x)) << 0)
++#define PA5_RG_LDO_VREF_SEL_VAL_MAX		(0x7)
++#define PA5_RG_TERM_CAL_P_MSK			GENMASK(19, 16)
++#define PA5_RG_TERM_CAL_P_VAL(x)		((0xF & (x)) << 16)
++#define PA5_RG_HSTX_LDO_OUT_SEL_MSK		GENMASK(29, 28)
++#define PA5_RG_HSTX_LDO_OUT_SEL_VAL(x)		((0x3 & (x)) << 28)
++
++#define U2P_U2PHYDTM0				(SPHY_U2_COM + 0x068)
++#define P2C_FORCE_UART_EN			BIT(26)
++#define P2C_FORCE_DATAIN			BIT(23)
++#define P2C_FORCE_DM_PULLDOWN			BIT(21)
++#define P2C_FORCE_DP_PULLDOWN			BIT(20)
++#define P2C_FORCE_XCVRSEL			BIT(19)
++#define P2C_FORCE_SUSPENDM			BIT(18)
++#define P2C_FORCE_TERMSEL			BIT(17)
++#define P2C_RG_DATAIN_MSK			GENMASK(13, 10)
++#define P2C_RG_DATAIN_VAL(x)			((0xf & (x)) << 10)
++#define P2C_RG_DMPULLDOWN			BIT(7)
++#define P2C_RG_DPPULLDOWN			BIT(6)
++#define P2C_RG_XCVRSEL_MSK			GENMASK(5, 4)
++#define P2C_RG_XCVRSEL_VAL(x)			((0x3 & (x)) << 4)
++#define P2C_RG_SUSPENDM				BIT(3)
++#define P2C_RG_TERMSEL				BIT(2)
++#define P2C_DTM0_PART_MSK	  \
++		(P2C_FORCE_DATAIN | P2C_FORCE_DM_PULLDOWN |	\
++		 P2C_FORCE_DP_PULLDOWN | P2C_FORCE_XCVRSEL |	\
++		 P2C_FORCE_TERMSEL | P2C_RG_DMPULLDOWN |	\
++		 P2C_RG_DPPULLDOWN | P2C_RG_TERMSEL)
++
++#define U2P_U2PHYDTM1				(SPHY_U2_COM + 0x06C)
++#define P2C_RG_UART_EN				BIT(16)
++#define P2C_FORCE_IDDIG				BIT(9)
++#define P2C_RG_VBUSVALID			BIT(5)
++#define P2C_RG_SESSEND				BIT(4)
++#define P2C_RG_AVALID				BIT(2)
++#define P2C_RG_IDDIG				BIT(1)
++
++/*	u3 phy bit fileds */
++#define U3P_DIG_GLB_38				(SPHY_U3_DIG_GLB + 0x38)
++#define P3D_TX_DET_P3_TRACK_OPTION		BIT(14)
++
++#define U3P_DIG_GLB_60				(SPHY_U3_DIG_GLB + 0x60)
++#define P3D_CKM_GATED_BIAS_DIS			BIT(13)
++#define P3D_CKM_XTAL_CK_DETECT_DIS		BIT(14)
++
++#define U3P_DIG_LN_RX_34			(SPHY_LN_DIG_RX0 + 0x34)
++#define P3LR_RXLFPS_G1_FWAKE_TH			GENMASK(7, 0)
++#define P3LR_RXLFPS_G1_FWAKE_TH_VAL(x)		((0xFF & (x)) << 0)
++#define P3LR_RXLFPS_G2_FWAKE_TH			GENMASK(15, 8)
++#define P3LR_RXLFPS_G2_FWAKE_TH_VAL(x)		((0xFF & (x)) << 8)
++#define P3LR_RXLFPS_FILTER_VAL_DFT		0x46
++#define P3LR_RXLFPS_FWAKE_SYS_TH		GENMASK(23, 16)
++#define P3LR_RXLFPS_FWAKE_SYS_TH_VAL(x)	((0xFF & (x)) << 16)
++#define P3LR_RXLFPS_FWAKE_SYS_TH_DFT		0xB9
++
++#define U3P_FEDIG_RG_29				(SPHY_LN_FEDIG + 0x74)
++#define P3FE_LN_RX_DFE_AUTO_OFF_EN		BIT(30)
++
++/* SPHY3-only LN0 SI tuning (N1A P4U3 P0/P1) */
++#define U3P_DIG_LN_RX_70			(SPHY_LN_DIG_RX0 + 0x70)
++#define P3LR_PPATH_DVN_G2_LTD0_MSK		GENMASK(7, 0)
++#define P3LR_PPATH_DVN_G2_LTD0_VAL		(0x28 << 0)
++#define P3LR_PPATH_DVN_G2_LTD1_MSK		GENMASK(15, 8)
++#define P3LR_PPATH_DVN_G2_LTD1_VAL		(0x58 << 8)
++
++#define U3P_DIG_LN_RX_7C			(SPHY_LN_DIG_RX0 + 0x7C)
++#define P3LR_STB_GAIN_G2_LTD0_MSK		GENMASK(15, 14)
++#define P3LR_STB_GAIN_G2_LTD0_VAL		(0x2 << 14)
++
++#define U3P_DIG_LN_DAIF_44			(SPHY_LN_DIG_DAIF + 0x44)
++#define P3LD_G2_CDR_IIR_GAIN_MSK		GENMASK(15, 13)
++#define P3LD_G2_CDR_IIR_GAIN_VAL		(0x2 << 13)
++
++#define U3P_DIG_LN_DAIF_58			(SPHY_LN_DIG_DAIF + 0x58)
++#define P3LD_G2_RX_CDR_FASTP_GAIN_MSK		GENMASK(31, 28)
++#define P3LD_G2_RX_CDR_FASTP_GAIN_VAL		(0xF << 28)
++
++#define U3P_DIG_LN_DAIF_60			(SPHY_LN_DIG_DAIF + 0x60)
++#define P3LD_G2_RX_LF_CTLE_CSEL_MSK		GENMASK(23, 21)
++#define P3LD_G2_RX_LF_CTLE_CSEL_VAL		(0x1 << 21)
++#define P3LD_G2_RX_LF_CTLE_RSEL_MSK		GENMASK(31, 28)
++#define P3LD_G2_RX_LF_CTLE_RSEL_VAL		(0x3 << 28)
++
++#define U3P_PHYA_LN_0C				(SPHY_LN_PHYA + 0x0C)
++#define P3L_RX_FE_RESERVE_MSK			GENMASK(23, 22)
++#define P3L_RX_FE_RESERVE_VAL			(0x0 << 22)
++
++// sw macros
++#define U3_CLK_WAIT_MS			10
++#define MS_TO_US			1000
++#define WAIT_UNIT_US			10
++#define TEST_HSRAM_ARRAY_SIZE		32
++
++static inline void usb_write(void __iomem *base, u32 offset, u32 val)
++{
++	writel(val, base + offset);
++}
++
++static inline u32 usb_read(void __iomem *base, u32 offset)
++{
++	return readl(base + offset);
++}
++
++static inline void usb_clr_bits(void __iomem *base, u32 offset, u32 bits)
++{
++	u32 tmp;
++
++	tmp = readl(base + offset);
++	tmp &= ~bits;
++	writel(tmp, base + offset);
++}
++
++static inline void usb_set_bits(void __iomem *base, u32 offset, u32 bits)
++{
++	u32 tmp;
++
++	tmp = readl(base + offset);
++	tmp |= bits;
++	writel(tmp, base + offset);
++}
++
++static inline void usb_update_bits(void __iomem *base, u32 offset, u32 mask, u32 bits)
++{
++	u32 tmp;
++
++	tmp = readl(base + offset);
++	tmp &= ~mask;
++	tmp |= bits;
++	writel(tmp, base + offset);
++}
++
++static inline int
++usb_read_poll_timeout(void __iomem *base, u32 offset, u32 check_val, int timeout_ms)
++{
++	int times = timeout_ms * MS_TO_US / WAIT_UNIT_US;
++	u32 val;
++
++	do {
++		val = usb_read(base, offset);
++		if (check_val == (val & check_val))
++			break;
++
++		udelay(WAIT_UNIT_US);
++	} while (--times > 0);
++
++	return times > 0 ? 0 : -ETIMEDOUT;
++}
++
++static void sphy_u2_init(struct mtk_usb_phy *phy)
++{
++	void __iomem *pbase = phy->port_base;
++
++	// switch to USB function, and enable usb pll
++	usb_clr_bits(pbase, U2P_U2PHYDTM0, P2C_FORCE_UART_EN | P2C_FORCE_SUSPENDM);
++
++	usb_clr_bits(pbase, U2P_U2PHYDTM1, P2C_RG_UART_EN);
++
++	usb_set_bits(pbase, U2P_USBPHYACR0, PA0_RG_U2_INTR_EN);
++
++	usb_clr_bits(pbase, U2P_U2PHYACR4, P2C_U2_GPIO_CTR_MSK);
++
++	// DP/DM BC1.1 path Disable
++	usb_clr_bits(pbase, U2P_USBPHYACR6, PA6_RG_U2_BC11_SW_EN);
++
++	//usb_update_bits(pbase, U2P_USBPHYACR6, PA6_RG_U2_SQTH_MSK, PA6_RG_U2_SQTH_VAL(2));
++
++	// set HS slew rate
++	//usb_update_bits(pbase, U2P_USBPHYACR5,
++	//		PA5_RG_U2_HSTX_SRCTRL_MSK, PA5_RG_U2_HSTX_SRCTRL_VAL(4));
++
++	// set de-emphasis (from sphy3/4)
++	usb_update_bits(pbase, U2P_USBPHYACR5, PA5_RG_U2_DE_EMPHASIS_MSK, PA5_RG_U2_DE_EMPHASIS(1));
++	// set LDO output follow de-emphasis  (from sphy3/4)
++	usb_update_bits(pbase, U2P_U2PHYACR5, PA5_RG_HSTX_LDO_OUT_SEL_MSK,
++			PA5_RG_HSTX_LDO_OUT_SEL_VAL(1));
++
++	usb_clr_bits(pbase, U2P_U2PHYDTM0, P2C_DTM0_PART_MSK);
++
++	usb_update_bits(pbase, U2P_USBPHYACR2, PA2_RG_U2_CLKREF_REV1_MSK, PA2_RG_U2_CLKREF_DFT);
++
++	/* OTG Enable */
++	usb_set_bits(pbase, U2P_USBPHYACR6, PA6_RG_U2_OTG_VBUSCMP_EN);
++
++	usb_set_bits(pbase, U2P_U2PHYDTM1, P2C_RG_VBUSVALID | P2C_RG_AVALID);
++
++	usb_clr_bits(pbase, U2P_U2PHYDTM1, P2C_RG_SESSEND);
++
++	pr_debug(" %s (%u)\n", __func__, phy->pid);
++}
++
++static void sphy_u2_exit(struct mtk_usb_phy *phy)
++{
++	/* OTG Enable */
++	usb_clr_bits(phy->port_base, U2P_USBPHYACR6, PA6_RG_U2_OTG_VBUSCMP_EN);
++
++	usb_clr_bits(phy->port_base, U2P_U2PHYDTM1, P2C_RG_VBUSVALID | P2C_RG_AVALID);
++
++	usb_set_bits(phy->port_base, U2P_U2PHYDTM1, P2C_RG_SESSEND);
++
++	pr_debug(" %s (%u)\n", __func__, phy->pid);
++}
++
++static void sphy_u2_param_tune(struct mtk_usb_phy *phy)
++{
++	void __iomem *pbase = phy->port_base;
++
++	pr_debug(" %s (%u)\n", __func__, phy->pid);
++
++	if (phy->u2p_disconnect_threshold) {
++		usb_update_bits(pbase, U2P_USBPHYACR6, PA6_RG_U2_DISCTH_MSK,
++				PA6_RG_U2_DISCTH_VAL(phy->u2p_disconnect_threshold));
++	}
++
++	if (phy->u2p_eye_rising_deemphasis) {
++		// set de-emphasis (from sphy3/4)
++		usb_update_bits(pbase, U2P_USBPHYACR5, PA5_RG_U2_DE_EMPHASIS_MSK,
++				PA5_RG_U2_DE_EMPHASIS(phy->u2p_eye_rising_deemphasis));
++	}
++
++	if (phy->u2p_eye_rising_txldoout) {
++		// it's better to set LDO-out as de-emphasis  (from sphy3/4)
++		usb_update_bits(pbase, U2P_U2PHYACR5, PA5_RG_HSTX_LDO_OUT_SEL_MSK,
++				PA5_RG_HSTX_LDO_OUT_SEL_VAL(phy->u2p_eye_rising_txldoout));
++	}
++
++	if (phy->u2p_eye_swing_vref) {
++		// disable efuse auto-load first
++		usb_set_bits(pbase, U2P_MISC_REG1, MR1_RG_EFUSE_AUTO_LOAD_DIS);
++		usb_update_bits(pbase, U2P_U2PHYACR5, PA5_RG_LDO_VREF_SEL_MSK,
++				PA5_RG_LDO_VREF_SEL_VAL(phy->u2p_eye_swing_vref));
++		// shall update Term only when Verf is max 7
++		if (phy->u2p_eye_swing_term &&
++			(phy->u2p_eye_swing_vref == PA5_RG_LDO_VREF_SEL_VAL_MAX)) {
++			usb_update_bits(pbase, U2P_U2PHYACR5, PA5_RG_TERM_CAL_P_MSK,
++					PA5_RG_TERM_CAL_P_VAL(phy->u2p_eye_swing_term));
++		}
++	}
++}
++
++static void sphy3_u3_lane0_init(struct mtk_usb_phy *phy)
++{
++	void __iomem *lane_base = phy->port_base + phy->u3p_offset + SPHY_LN0_OFFSET;
++
++	pr_debug("sphy3: %s\n", __func__);
++
++	usb_update_bits(lane_base, U3P_DIG_LN_RX_70,
++			P3LR_PPATH_DVN_G2_LTD0_MSK | P3LR_PPATH_DVN_G2_LTD1_MSK,
++			P3LR_PPATH_DVN_G2_LTD0_VAL | P3LR_PPATH_DVN_G2_LTD1_VAL);
++	usb_update_bits(lane_base, U3P_DIG_LN_RX_7C,
++			P3LR_STB_GAIN_G2_LTD0_MSK,
++			P3LR_STB_GAIN_G2_LTD0_VAL);
++	usb_update_bits(lane_base, U3P_DIG_LN_DAIF_44,
++			P3LD_G2_CDR_IIR_GAIN_MSK,
++			P3LD_G2_CDR_IIR_GAIN_VAL);
++	usb_update_bits(lane_base, U3P_DIG_LN_DAIF_58,
++			P3LD_G2_RX_CDR_FASTP_GAIN_MSK,
++			P3LD_G2_RX_CDR_FASTP_GAIN_VAL);
++	usb_update_bits(lane_base, U3P_DIG_LN_DAIF_60,
++			P3LD_G2_RX_LF_CTLE_CSEL_MSK | P3LD_G2_RX_LF_CTLE_RSEL_MSK,
++			P3LD_G2_RX_LF_CTLE_CSEL_VAL | P3LD_G2_RX_LF_CTLE_RSEL_VAL);
++	usb_clr_bits(lane_base, U3P_PHYA_LN_0C, P3L_RX_FE_RESERVE_MSK);
++}
++
++static void sphy4_u3_lane_init(struct mtk_usb_phy *phy, u32 lane_num)
++{
++	void __iomem *lane_base;
++
++	pr_debug(" %s (%u)\n", __func__, lane_num);
++
++	lane_base = phy->port_base + phy->u3p_offset + SPHY_LN0_OFFSET;
++	if (lane_num != 0)
++		lane_base = lane_base + SPHY_LN_BANKS_SIZE;
++
++	usb_update_bits(lane_base, U3P_DIG_LN_RX_34,
++			P3LR_RXLFPS_G1_FWAKE_TH | P3LR_RXLFPS_G2_FWAKE_TH |
++			P3LR_RXLFPS_FWAKE_SYS_TH,
++			(P3LR_RXLFPS_G1_FWAKE_TH_VAL(P3LR_RXLFPS_FILTER_VAL_DFT) |
++			 P3LR_RXLFPS_G2_FWAKE_TH_VAL(P3LR_RXLFPS_FILTER_VAL_DFT) |
++			 P3LR_RXLFPS_FWAKE_SYS_TH_VAL(P3LR_RXLFPS_FWAKE_SYS_TH_DFT)));
++
++	// disable DFE auto off function
++	usb_clr_bits(lane_base, U3P_FEDIG_RG_29, P3FE_LN_RX_DFE_AUTO_OFF_EN);
++}
++
++static void sphy_u3_init(struct mtk_usb_phy *phy)
++{
++	void __iomem *pbase = phy->port_base + phy->u3p_offset;
++
++	pr_debug(" %s (%u)\n", __func__, phy->pid);
++
++	if (phy->hw_type == PHY_HWIP_SPHY3) {
++		usb_set_bits(pbase, U3P_DIG_GLB_60, P3D_CKM_XTAL_CK_DETECT_DIS);
++		usb_clr_bits(pbase, U3P_DIG_GLB_60, P3D_CKM_GATED_BIAS_DIS);
++		sphy3_u3_lane0_init(phy);
++	} else if (phy->hw_type == PHY_HWIP_SPHY4) {
++		// Apply detection option in P3 and backs to sleep
++		usb_set_bits(pbase, U3P_DIG_GLB_38, P3D_TX_DET_P3_TRACK_OPTION);
++
++		sphy4_u3_lane_init(phy, 0);
++		sphy4_u3_lane_init(phy, 1);
++	}
++}
++
++static void sphy_u3_exit(struct mtk_usb_phy *phy)
++{}
++
++static int sphy_power_on(struct usb3_sphy *sphy)
++{
++	struct mtk_usb_phy *phy;
++	int i;
++
++	if (!sphy)
++		return 0;
++
++	for (i = 0; i < sphy->phy_cnt; i++) {
++		phy = &sphy->phys[i];
++
++		sphy_u2_init(phy);
++		sphy_u2_param_tune(phy);
++
++		if (phy->type == PHY_TYPE_USB3)
++			sphy_u3_init(phy);
++	}
++
++	pr_debug(" %s\n", __func__);
++	return 0;
++}
++
++static int sphy_power_off(struct usb3_sphy *sphy)
++{
++	struct mtk_usb_phy *phy;
++	int i;
++
++	if (!sphy)
++		return 0;
++
++	for (i = 0; i < sphy->phy_cnt; i++) {
++		phy = &sphy->phys[i];
++
++		sphy_u2_exit(phy);
++
++		if (phy->type == PHY_TYPE_USB3)
++			sphy_u3_exit(phy);
++	}
++
++	pr_debug(" %s\n", __func__);
++	return 0;
++}
++
++static void usb3_ippc_disable(struct xhci_plat_priv *priv)
++{
++	void __iomem *ibase = priv->ippc_base;
++	u32 i;
++
++	dev_dbg(priv->dev, " %s\n", __func__);
++
++	// power down and disable u3 ports
++	for (i = 0; i < priv->u3port_cnt; i++) {
++		if (BIT(i) & priv->u3port_disable_mask)
++			continue;
++
++		usb_set_bits(ibase, IPPC_U3_CTRL(i), CTRL_U3_PORT_PDN | CTRL_U3_PORT_DIS);
++	}
++
++	// power down and disable all u2 ports
++	for (i = 0; i < priv->u2port_cnt; i++)
++		usb_set_bits(ibase, IPPC_U2_CTRL(i), CTRL_U2_PORT_PDN | CTRL_U2_PORT_DIS);
++
++	// power down host ip
++	usb_set_bits(ibase, IPPC_IP_PW_CTRL1, CTRL1_IP_HOST_PDN);
++}
++
++static int usb3_ippc_enable(struct xhci_plat_priv *priv)
++{
++	void __iomem *ibase = priv->ippc_base;
++	u32 check_val;
++	u32 u3port_dis_cnt = 0;
++	u32 i;
++	int status;
++
++	dev_dbg(priv->dev, " %s\n", __func__);
++
++	// disable ck gate
++	usb_clr_bits(ibase, IPPC_CSR_CK_CTRL, CK_CSR_BUS_CK_GATE_EN | CK_PHY_BUS_CK_GATE_EN);
++
++	// power on host ip
++	usb_clr_bits(ibase, IPPC_IP_PW_CTRL1, CTRL1_IP_HOST_PDN);
++
++	// power on and enable u3 ports
++	for (i = 0; i < priv->u3port_cnt; i++) {
++		if (BIT(i) & priv->u3port_disable_mask) {
++			usb_set_bits(ibase, IPPC_U3_CTRL(i), CTRL_U3_PORT_PDN | CTRL_U3_PORT_DIS);
++			u3port_dis_cnt++;
++			continue;
++		}
++
++		usb_update_bits(ibase, IPPC_U3_CTRL(i),
++				CTRL_U3_PORT_PDN | CTRL_U3_PORT_DIS | CTRL_U3_PORT_HOST_SEL,
++				CTRL_U3_PORT_HOST_SEL);
++	}
++
++	// power on and enable all u2 ports
++	for (i = 0; i < priv->u2port_cnt; i++) {
++		usb_update_bits(ibase, IPPC_U2_CTRL(i),
++				CTRL_U2_PORT_PDN | CTRL_U2_PORT_DIS | CTRL_U2_PORT_HOST_SEL,
++				CTRL_U2_PORT_HOST_SEL);
++	}
++
++	//
++	// wait for clocks to be stable, and clock domains reset to
++	// be inactive after power on and enable ports
++	//
++	check_val = STS1_SYSPLL_STABLE | STS1_REF_RST | STS1_SYS125_RST | STS1_XHCI_RST;
++	if (priv->u3port_cnt > u3port_dis_cnt)
++		check_val |= STS1_U3_MAC_RST;
++
++	status = usb_read_poll_timeout(ibase, IPPC_IP_PW_STS1, check_val, U3_CLK_WAIT_MS);
++	if (status)
++		dev_warn(priv->dev, " xHCI wait clocks timeout\n");
++
++	return status;
++}
++
++static int usb3_ippc_enter_lps(struct xhci_plat_priv *priv)
++{
++	void __iomem *ibase = priv->ippc_base;
++	u32 i;
++	int status;
++
++	// power down u3 ports
++	for (i = 0; i < priv->u3port_cnt; i++) {
++		if (BIT(i) & priv->u3port_disable_mask)
++			continue;
++
++		usb_set_bits(ibase, IPPC_U3_CTRL(i), CTRL_U3_PORT_PDN);
++	}
++
++	// power down all u2 ports
++	for (i = 0; i < priv->u2port_cnt; i++)
++		usb_set_bits(ibase, IPPC_U2_CTRL(i), CTRL_U2_PORT_PDN);
++
++	// power down host ip
++	usb_set_bits(ibase, IPPC_IP_PW_CTRL1, CTRL1_IP_HOST_PDN);
++
++	status = usb_read_poll_timeout(ibase, IPPC_IP_PW_STS1, STS1_IP_SLEEP, 10);
++	if (status)
++		dev_err(priv->dev, " xHCI sleep failed\n");
++
++	dev_info(priv->dev, " ip-sleep %d\n",
++		!!(usb_read(ibase, IPPC_IP_PW_STS1) & STS1_IP_SLEEP));
++
++	return status;
++}
++
++static int usb3_ippc_exit_lps(struct xhci_plat_priv *priv)
++{
++	void __iomem *ibase = priv->ippc_base;
++	u32 i;
++	int status;
++
++	dev_info(priv->dev, " ip-sleep %d\n",
++		!!(usb_read(ibase, IPPC_IP_PW_STS1) & STS1_IP_SLEEP));
++
++	// clear reset
++	usb_clr_bits(ibase, IPPC_IP_PW_CTRL0, CTRL0_IP_SW_RST);
++
++	// disable ck gate
++	usb_clr_bits(ibase, IPPC_CSR_CK_CTRL, CK_CSR_BUS_CK_GATE_EN | CK_PHY_BUS_CK_GATE_EN);
++
++	// power on host ip
++	usb_clr_bits(ibase, IPPC_IP_PW_CTRL1, CTRL1_IP_HOST_PDN);
++
++	// power on u3 ports
++	for (i = 0; i < priv->u3port_cnt; i++) {
++		if (BIT(i) & priv->u3port_disable_mask) {
++			usb_set_bits(ibase, IPPC_U3_CTRL(i), CTRL_U3_PORT_PDN | CTRL_U3_PORT_DIS);
++			continue;
++		}
++
++		usb_update_bits(ibase, IPPC_U3_CTRL(i),
++				CTRL_U3_PORT_PDN | CTRL_U3_PORT_DIS | CTRL_U3_PORT_HOST_SEL,
++				CTRL_U3_PORT_HOST_SEL);
++	}
++
++	// power on all u2 ports
++	for (i = 0; i < priv->u2port_cnt; i++) {
++		usb_update_bits(ibase, IPPC_U2_CTRL(i),
++				CTRL_U2_PORT_PDN | CTRL_U2_PORT_DIS | CTRL_U2_PORT_HOST_SEL,
++				CTRL_U2_PORT_HOST_SEL);
++	}
++
++	status = usb_read_poll_timeout(ibase, IPPC_IP_PW_STS1,
++				       STS1_SYSPLL_STABLE | STS1_XHCI_RST, U3_CLK_WAIT_MS);
++	if (status)
++		dev_err(priv->dev, " xHCI wait clocks timeout\n");
++
++	return status;
++}
++
++static void usb3_ippc_get_port_cnt(struct xhci_plat_priv *priv)
++{
++	u32 cap;
++
++	cap = usb_read(priv->ippc_base, IPPC_IP_XHCI_CAP);
++	priv->u2port_cnt = CAP_U2_PORT_NUM(cap);
++	priv->u3port_cnt = CAP_U3_PORT_NUM(cap);
++
++	dev_dbg(priv->dev, " xHCI - u2 ports:%u, u3 ports:%u\n",
++		priv->u2port_cnt, priv->u3port_cnt);
++}
++
++static void usb3_ip_reset(struct xhci_plat_priv *priv)
++{
++	// Todo: peri top reset?
++
++	// reset whole ip
++	usb_set_bits(priv->ippc_base, IPPC_IP_PW_CTRL0, CTRL0_IP_SW_RST);
++	udelay(1);
++	usb_clr_bits(priv->ippc_base, IPPC_IP_PW_CTRL0, CTRL0_IP_SW_RST);
++
++	// power down device ip, otherwise ip-sleep will fail
++	usb_set_bits(priv->ippc_base, IPPC_IP_PW_CTRL2, CTRL2_IP_DEV_PDN);
++}
++
++static void usb3_hsram_init(struct xhci_plat_priv *priv)
++{
++	void __iomem *embase = priv->ext_mac_base;
++	int i;
++
++	usb_write(embase, TEST_HSRAM_DBGCTL, THDC_SRAM_DBG_EN);
++	usb_write(embase, TEST_HSRAM_DBGMODE, THDM_SRAM_DM_EP_SLOT);
++	usb_write(embase, TEST_HSRAM_DBGSEL, THDS_SRAM_DS_EP_SLOT);
++
++	for (i = 0; i < TEST_HSRAM_ARRAY_SIZE; i++) {
++		usb_write(embase, TEST_HSRAM_DBGADR,
++			  THDA_SRAM_ADDR_VAL(i) | THDA_SRAM_DWSEL_VAL(THDA_DWSEL_32B_TO_64B));
++		usb_write(embase, TEST_HSRAM_DBGDR, 0);
++	}
++
++	// restore default value
++	usb_write(embase, TEST_HSRAM_DBGCTL, THDC_SRAM_DBG_WP);
++	usb_write(embase, TEST_HSRAM_DBGMODE, 0);
++	usb_write(embase, TEST_HSRAM_DBGSEL, 0);
++}
++
++static void usb3_mac_ext_init(struct xhci_plat_priv *priv)
++{
++	void __iomem *embase = priv->ext_mac_base;
++
++	// workaround:
++	// SSUSB INTR EP not resume link after doorbell issue, can't enter u1/u2
++	// when isoc is active;
++	usb_set_bits(embase, TEST_HSCH_CFG1, THC1_PORT_IDLE_WITH_ISO);
++	usb_set_bits(embase, TEST_HSCH_CFG1, THC1_PORT_IDLE_WITH_INT);
++	// SSUSB ISO ACK missing due to unexpected PING reject issue
++	// don't check TD status, just resume anyway
++	usb_clr_bits(embase, TEST_HSCH_CFG1, THC1_SCH3_INT_PING_TD_CHK);
++	// isoc miss service error when run multi ep stress test(bulk/intr/isoc)
++	usb_set_bits(embase, TEST_HSCH_CFG1, THC1_BURST_TD_OFF | THC1_OUT_NUMP_REF);
++	// decrease LS/FS default BW overhead
++	usb_update_bits(embase, TEST_SCH_CFG6,
++			(TSC6_OH_LS_INT_IN_MSK | TSC6_OH_LS_INT_OUT_MSK),
++			(TSC6_OH_LS_INT_IN_VAL(TSC6_OH_LS_INT_DFT) |
++			 TSC6_OH_LS_INT_OUT_VAL(TSC6_OH_LS_INT_DFT)));
++	usb_update_bits(embase, TEST_SCH_CFG5,
++			(TSC5_OH_FS_INT_IN_MSK | TSC5_OH_FS_INT_OUT_MSK),
++			(TSC5_OH_FS_INT_IN_VAL(TSC5_OH_FS_INT_DFT) |
++			 TSC5_OH_FS_INT_OUT_VAL(TSC5_OH_FS_INT_DFT)));
++	usb_update_bits(embase, TEST_SCH_CFG5,
++			(TSC5_OH_FS_ISO_IN_MSK | TSC5_OH_FS_ISO_OUT_MSK),
++			(TSC5_OH_FS_ISO_IN_VAL(TSC5_OH_FS_ISO_DFT) |
++			 TSC5_OH_FS_ISO_OUT_VAL(TSC5_OH_FS_ISO_DFT)));
++
++	// fix Gen2 SSD UASP Read performance low issue
++	usb_update_bits(embase, TEST_XACT3_CFG, TXC_TX_TMOUT_MSK,
++			TXC_TX_TMOUT_VAL(TXC_TX_TMOUT_VAL_DFT));
++
++	// WA for xhcicv test
++	usb_set_bits(embase, TEST_CMD_CFG, TCC_PARAM_ERR_CHK_DIS);
++	usb_clr_bits(embase, TEST_RST_CTRL0, TRC_HCRST_RXDETECT_EN);
++	usb_set_bits(embase, TEST_EP_CFG, TEC_STOP_EP_OPT);
++	usb_set_bits(embase, TEST_TRBQ_CFG, TTC_TRB_ERR_CHK_DIS);
++
++	usb3_hsram_init(priv);
++}
++
++static int xhci_mtk_restore_local(struct xhci_plat_priv *priv)
++{
++	int ret;
++
++	sphy_power_on(&priv->sphy);
++
++	usb3_ippc_get_port_cnt(priv);
++
++	ret = usb3_ippc_exit_lps(priv);
++	if (ret)
++		return ret;
++
++	usb3_mac_ext_init(priv);
++
++	return 0;
++}
++
++int xhci_mtk_exit_lps(struct xhci_hcd *xhci)
++{
++	struct xhci_plat_priv *priv = xhci_to_priv(xhci);
++	int ret;
++
++	dev_dbg(priv->dev, " %s\n", __func__);
++
++	ret = mtk_pwrap_dev_resume(priv->pwrap_cfg, 0);
++	if (ret) {
++		dev_err(priv->dev, "pwrap resume failed (%d)\n", ret);
++		return ret;
++	}
++
++	return xhci_mtk_restore_local(priv);
++}
++
++int xhci_mtk_enter_lps(struct xhci_hcd *xhci)
++{
++	struct xhci_plat_priv *priv = xhci_to_priv(xhci);
++	int ret, rollback_ret;
++
++	ret = usb3_ippc_enter_lps(priv);
++	if (ret)
++		goto restore_local;
++
++	sphy_power_off(&priv->sphy);
++
++	ret = mtk_pwrap_dev_suspend(priv->pwrap_cfg, 0);
++	if (!ret)
++		return 0;
++
++	dev_err(priv->dev, "pwrap suspend failed (%d)\n", ret);
++
++	/*
++	 * A failed Power Wrap request may still have reached firmware. Confirm
++	 * D0 before accessing local USB registers during rollback.
++	 */
++	rollback_ret = mtk_pwrap_dev_resume(priv->pwrap_cfg, 0);
++	if (rollback_ret) {
++		dev_err(priv->dev, "pwrap suspend rollback failed (%d)\n",
++			rollback_ret);
++		/* Let the normal resume callback retry D0 before touching MMIO. */
++		return 0;
++	}
++
++restore_local:
++	rollback_ret = xhci_mtk_restore_local(priv);
++	if (rollback_ret) {
++		dev_err(priv->dev, "failed to restore local hardware (%d)\n",
++			rollback_ret);
++		/* Keep PM bookkeeping suspended for a later recovery attempt. */
++		return 0;
++	}
++
++	return ret;
++}
++
++int xhci_mtk_prepare_hw(struct xhci_hcd *xhci)
++{
++	struct xhci_plat_priv *priv = xhci_to_priv(xhci);
++	int ret;
++
++	dev_dbg(priv->dev, " %s\n", __func__);
++
++	/*
++	 * Platforms without Power Wrap device control for this controller
++	 * (no firmware entry, or no SSPM transport bound) report -ENODEV so
++	 * the caller can fall back to generic xHCI operation. A rejected
++	 * SCMI probe on a platform that has the transport stays fatal.
++	 */
++	if (!mtk_pwrap_dev_control_available((char *)priv->acpi_path.pointer)) {
++		dev_info(priv->dev, "no power wrap device control for %s\n",
++			 (char *)priv->acpi_path.pointer);
++		return -ENODEV;
++	}
++
++	// power up
++	priv->pwrap_cfg = mtk_pwrap_dev_probe((char *)priv->acpi_path.pointer);
++	if (!priv->pwrap_cfg) {
++		dev_err(priv->dev, "power wrap probe failed\n");
++		return -EINVAL;
++	}
++
++	sphy_power_on(&priv->sphy);
++
++	usb3_ip_reset(priv);
++
++	usb3_ippc_get_port_cnt(priv);
++
++	ret = usb3_ippc_enable(priv);
++	if (ret) {
++		xhci_mtk_release_hw(xhci, true);
++		return ret;
++	}
++
++	usb3_mac_ext_init(priv);
++
++	return 0;
++}
++
++void xhci_mtk_release_hw(struct xhci_hcd *xhci, bool hw_accessible)
++{
++	struct xhci_plat_priv *priv = xhci_to_priv(xhci);
++
++	/* Avoid IPPC and PHY accesses when the power state is unconfirmed. */
++	if (hw_accessible) {
++		usb3_ippc_disable(priv);
++		sphy_power_off(&priv->sphy);
++	}
++
++	mtk_pwrap_dev_remove(priv->pwrap_cfg);
++	priv->pwrap_cfg = NULL;
++}
++
++int xhci_mtk_get_resources(struct platform_device *pdev, struct xhci_hcd *xhci)
++{
++	struct xhci_plat_priv *priv = xhci_to_priv(xhci);
++	struct device *dev = &pdev->dev;
++	struct acpi_device *adev = ACPI_COMPANION(dev);
++	acpi_status status;
++	void __iomem *phy_base;
++	struct usb3_sphy *sphy;
++	struct mtk_usb_phy *phy;
++	u32 phy_type = 0;
++	u32 eye_swing[2] = {0, };
++	u32 disth = 0;
++	u32 deemph = 0;
++	u32 txldo = 0;
++	int ret;
++
++	if (!adev)
++		return dev_err_probe(dev, -ENODEV, "missing ACPI companion\n");
++
++	// required
++	ret = device_property_read_u32(dev, "mtk-phy-type", &phy_type);
++	if (ret)
++		return dev_err_probe(dev, ret, "missing mtk-phy-type\n");
++	if (phy_type != PHY_HWIP_SPHY3 && phy_type != PHY_HWIP_SPHY4)
++		return dev_err_probe(dev, -EINVAL,
++				     "unsupported mtk-phy-type: %u\n", phy_type);
++	dev_info(dev, "mtk-phy-type: %x\n", phy_type);
++
++	priv->ext_mac_base = devm_platform_ioremap_resource(pdev, 1);
++	if (IS_ERR(priv->ext_mac_base)) {
++		ret = PTR_ERR(priv->ext_mac_base);
++		goto err_ext_mac;
++	}
++
++	priv->ippc_base = devm_platform_ioremap_resource(pdev, 2);
++	if (IS_ERR(priv->ippc_base)) {
++		ret = PTR_ERR(priv->ippc_base);
++		goto err_ippc;
++	}
++
++	phy_base = devm_platform_ioremap_resource(pdev, 3);
++	if (IS_ERR(phy_base)) {
++		ret = PTR_ERR(phy_base);
++		goto err_phy;
++	}
++
++	priv->dev = dev;
++	priv->acpi_path.length = ACPI_ALLOCATE_BUFFER;
++	priv->acpi_path.pointer = NULL;
++	status = acpi_get_name(adev->handle, ACPI_FULL_PATHNAME, &priv->acpi_path);
++	if (ACPI_FAILURE(status)) {
++		dev_err(&pdev->dev, "Failed to get ACPI device path\n");
++		return -EINVAL;
++	}
++
++	ret = acpi_dev_uid_to_integer(adev, &priv->uid);
++	if (ret)
++		dev_err(&pdev->dev, "error: no _UID found\n");
++	else
++		dev_info(&pdev->dev, "find acpi _UID: %x\n", (int)priv->uid);
++
++	// optional
++	device_property_read_u32(dev, "mtk-u3port-disable-mask", &priv->u3port_disable_mask);
++	dev_info(&pdev->dev, "mtk-u3port-disable-mask: %x\n", priv->u3port_disable_mask);
++
++	// optional
++	device_property_read_u32(dev, "mtk-u2phy-discth", &disth);
++	dev_info(&pdev->dev, "mtk-u2phy-discth: %x\n", disth);
++
++	// optional
++	device_property_read_u32(dev, "mtk-u2phy-de-emphasis", &deemph);
++	dev_info(&pdev->dev, "mtk-u2phy-de-emphasis: %x\n", deemph);
++
++	// optional
++	device_property_read_u32(dev, "mtk-u2phy-tx-ldo-out", &txldo);
++	dev_info(&pdev->dev, "mtk-u2phy-tx-ldo-out: %x\n", txldo);
++
++	/*
++	 * get u2phy eye swing adjust, optional
++	 * Note: tune Term only when Vref is max 7, otherwise Term is ignored
++	 */
++	device_property_read_u32_array(dev, "mtk-u2phy-eye-swing", eye_swing, 2);
++	dev_info(dev, "eye swing: val[0]=0x%x, val[1]=0x%x\n", eye_swing[0], eye_swing[1]);
++
++	sphy = &priv->sphy;
++	sphy->phy_cnt = 1; // by default
++	phy = &sphy->phys[0];
++	phy->port_base = phy_base;
++	phy->hw_type = phy_type;
++	phy->pid = PHY_ID_U3_P0;
++	phy->type = PHY_TYPE_USB3;
++	phy->u3p_offset = SPHY_U3_BASE_OFFSET;
++	phy->u2p_eye_swing_vref = eye_swing[0];
++	phy->u2p_eye_swing_term = eye_swing[1];
++	phy->u2p_eye_rising_deemphasis = deemph;
++	phy->u2p_eye_rising_txldoout = txldo;
++	phy->u2p_disconnect_threshold = disth;
++
++	// p4u3 port-1 has the 2nd u2 port
++	if (priv->uid == 0x5) {
++		sphy->phy_cnt = 2;
++		phy = &sphy->phys[1];
++		phy->port_base = phy_base + SPHY_PORT_BANKS_SIZE;
++		phy->hw_type = phy_type;
++		phy->pid = PHY_ID_U2_P1;
++		phy->type = PHY_TYPE_USB2;
++		phy->u2p_eye_swing_vref = eye_swing[0];
++		phy->u2p_eye_swing_term = eye_swing[1];
++		phy->u2p_eye_rising_deemphasis = deemph;
++		phy->u2p_eye_rising_txldoout = txldo;
++		phy->u2p_disconnect_threshold = disth;
++	}
++
++	return 0;
++
++err_ext_mac:
++err_ippc:
++err_phy:
++	return ret;
++}
++
++void xhci_mtk_free_resources(struct platform_device *pdev, struct xhci_hcd *xhci)
++{
++	struct xhci_plat_priv *priv = xhci_to_priv(xhci);
++
++	ACPI_FREE(priv->acpi_path.pointer);
++	priv->acpi_path.pointer = NULL;
++	priv->acpi_path.length = 0;
++}
+diff --git a/drivers/usb/host/xhci-mtk-v2.h b/drivers/usb/host/xhci-mtk-v2.h
+new file mode 100644
+index 000000000..74cd4ab7f
+--- /dev/null
++++ b/drivers/usb/host/xhci-mtk-v2.h
+@@ -0,0 +1,85 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Copyright (c) 2026 MediaTek Inc.
++ *
++ * Author: Chunfeng Yun <chunfeng.yun@mediatek.com>
++ */
++
++#ifndef __LINUX_XHCI_MTK_V2_H
++#define __LINUX_XHCI_MTK_V2_H
++
++#include <dt-bindings/phy/phy.h>
++#include <linux/acpi.h>
++
++#include "xhci.h"
++
++enum phy_hwip_type {
++	PHY_HWIP_SPHY3 = 3,
++	PHY_HWIP_SPHY4,
++};
++
++enum usb_phy_id {
++	PHY_ID_U3_P0 = 0,
++	PHY_ID_U2_P1,
++	PHY_ID_U2_P2,
++	PHY_ID_U2_P3,
++};
++
++struct mtk_usb_phy {
++	void __iomem *port_base;
++	u32 u3p_offset;	// when support u3
++	u32 pid;
++	u32 type;
++	enum phy_hwip_type hw_type;
++	u32  u2p_disconnect_threshold;
++	u32  u2p_eye_swing_vref;
++	u32  u2p_eye_swing_term;
++	u32  u2p_eye_rising_deemphasis;
++	u32  u2p_eye_rising_txldoout;
++};
++
++struct usb3_sphy {
++	int phy_cnt;	 // total number of hw port, 'u2 + u3' pair or u2 only
++	struct mtk_usb_phy phys[4];
++};
++
++#if IS_ENABLED(CONFIG_USB_XHCI_MTK_V2)
++int xhci_mtk_exit_lps(struct xhci_hcd *xhci);
++int xhci_mtk_enter_lps(struct xhci_hcd *xhci);
++int xhci_mtk_prepare_hw(struct xhci_hcd *xhci);
++void xhci_mtk_release_hw(struct xhci_hcd *xhci, bool hw_accessible);
++int xhci_mtk_get_resources(struct platform_device *pdev, struct xhci_hcd *xhci);
++void xhci_mtk_free_resources(struct platform_device *pdev, struct xhci_hcd *xhci);
++
++#else
++
++static inline int xhci_mtk_exit_lps(struct xhci_hcd *xhci)
++{
++	return 0;
++}
++
++static inline int xhci_mtk_enter_lps(struct xhci_hcd *xhci)
++{
++	return 0;
++}
++
++static inline int xhci_mtk_prepare_hw(struct xhci_hcd *xhci)
++{
++	return 0;
++}
++
++static inline void xhci_mtk_release_hw(struct xhci_hcd *xhci,
++				       bool hw_accessible)
++{}
++
++static inline int xhci_mtk_get_resources(struct platform_device *pdev, struct xhci_hcd *xhci)
++{
++	return 0;
++}
++
++static inline void xhci_mtk_free_resources(struct platform_device *pdev, struct xhci_hcd *xhci)
++{}
++
++#endif
++
++#endif /* __LINUX_XHCI_MTK_V2_H */
+diff --git a/drivers/usb/host/xhci-plat.c b/drivers/usb/host/xhci-plat.c
+index 6fd595f81..4fddee468 100644
+--- a/drivers/usb/host/xhci-plat.c
++++ b/drivers/usb/host/xhci-plat.c
+@@ -15,6 +15,7 @@
+ #include <linux/of.h>
+ #include <linux/of_device.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_wakeirq.h>
+ #include <linux/usb/phy.h>
+ #include <linux/slab.h>
+ #include <linux/acpi.h>
+@@ -25,6 +26,7 @@
+ #include "xhci.h"
+ #include "xhci-plat.h"
+ #include "xhci-mvebu.h"
++#include "xhci-mtk-v2.h"
+ 
+ static struct hc_driver __read_mostly xhci_plat_hc_driver;
+ 
+@@ -97,7 +99,6 @@ static int xhci_plat_setup(struct usb_hcd *hcd)
+ {
+ 	int ret;
+ 
+-
+ 	ret = xhci_priv_init_quirk(hcd);
+ 	if (ret)
+ 		return ret;
+@@ -153,6 +154,38 @@ static const struct of_device_id usb_xhci_of_match[] = {
+ MODULE_DEVICE_TABLE(of, usb_xhci_of_match);
+ #endif
+ 
++/*
++ * On MediaTek v2 xHCI the system wake event is described by firmware as an
++ * ACPI GpioInt: an EINT line routed to the SPM, which is what can wake the SoC
++ * from s2idle.  It is not a platform IRQ resource, so the index 1 lookup never
++ * finds it, and the index 0 lookup only falls back to a GpioInt when there is
++ * no normal interrupt.  Look it up explicitly and prefer it when firmware marks
++ * it wake-capable, and fall back to the second normal interrupt otherwise.
++ */
++static int xhci_plat_mtk_get_wakeup_irq(struct platform_device *pdev,
++					bool *from_gpio, bool *wake_capable)
++{
++	struct acpi_device *adev = ACPI_COMPANION(&pdev->dev);
++	int irq;
++
++	*from_gpio = false;
++	*wake_capable = false;
++
++	if (adev) {
++		irq = acpi_dev_gpio_irq_wake_get(adev, 0, wake_capable);
++		if (irq > 0 && *wake_capable) {
++			*from_gpio = true;
++			return irq;
++		}
++		if (irq == -EPROBE_DEFER)
++			return irq;
++		dev_dbg(&pdev->dev, "no usable ACPI GpioInt wake irq (%d)\n", irq);
++		*wake_capable = false;
++	}
++
++	return platform_get_irq_optional(pdev, 1);
++}
++
+ int xhci_plat_probe(struct platform_device *pdev, struct device *sysdev, const struct xhci_plat_priv *priv_match)
+ {
+ 	const struct hc_driver	*driver;
+@@ -164,6 +197,10 @@ int xhci_plat_probe(struct platform_device *pdev, struct device *sysdev, const s
+ 	int			irq;
+ 	struct xhci_plat_priv	*priv = NULL;
+ 	const struct of_device_id *of_match;
++	bool mtk_hw_prepared = false;
++	int wakeup_irq = -1;
++	bool wakeup_from_gpio = false;
++	bool wakeup_capable = false;
+ 
+ 	if (usb_disabled())
+ 		return -ENODEV;
+@@ -246,6 +283,39 @@ int xhci_plat_probe(struct platform_device *pdev, struct device *sysdev, const s
+ 		*priv = *priv_match;
+ 	}
+ 
++	if (priv && priv->is_mtk_v2) {
++
++		wakeup_irq = xhci_plat_mtk_get_wakeup_irq(pdev, &wakeup_from_gpio,
++							  &wakeup_capable);
++		if (wakeup_irq == -EPROBE_DEFER) {
++			ret = wakeup_irq;
++			goto disable_clk;
++		}
++
++		ret = xhci_mtk_get_resources(pdev, xhci);
++		if (ret)
++			goto disable_clk;
++
++		ret = xhci_mtk_prepare_hw(xhci);
++		if (ret == -ENODEV) {
++			/*
++			 * No Power Wrap device control for this controller
++			 * on this platform. Run it as a plain xHCI controller,
++			 * as the PNP0D15 compatible ID did before the MediaTek
++			 * glue matched the _HID.
++			 */
++			dev_info(&pdev->dev,
++				 "no power wrap device control, using generic xHCI\n");
++			xhci_mtk_free_resources(pdev, xhci);
++			priv->is_mtk_v2 = 0;
++			wakeup_irq = -1;
++		} else if (ret) {
++			goto free_rscs;
++		} else {
++			mtk_hw_prepared = true;
++		}
++	}
++
+ 	device_set_wakeup_capable(&pdev->dev, true);
+ 
+ 	xhci->main_hcd = hcd;
+@@ -277,6 +347,9 @@ int xhci_plat_probe(struct platform_device *pdev, struct device *sysdev, const s
+ 		if (device_property_read_bool(tmpdev, "xhci-skip-phy-init-quirk"))
+ 			xhci->quirks |= XHCI_SKIP_PHY_INIT;
+ 
++		if (device_property_read_bool(tmpdev, "xhci-nvidia-mediatek-host"))
++			xhci->quirks |= XHCI_NVIDIA_MT8901_HOST;
++
+ 		device_property_read_u32(tmpdev, "imod-interval-ns",
+ 					 &xhci->imod_interval);
+ 		device_property_read_u16(tmpdev, "num-hc-interrupters",
+@@ -293,12 +366,12 @@ int xhci_plat_probe(struct platform_device *pdev, struct device *sysdev, const s
+ 		if (IS_ERR(hcd->usb_phy)) {
+ 			ret = PTR_ERR(hcd->usb_phy);
+ 			if (ret == -EPROBE_DEFER)
+-				goto disable_clk;
++				goto free_rscs;
+ 			hcd->usb_phy = NULL;
+ 		} else {
+ 			ret = usb_phy_init(hcd->usb_phy);
+ 			if (ret)
+-				goto disable_clk;
++				goto free_rscs;
+ 		}
+ 	}
+ 
+@@ -352,6 +425,31 @@ int xhci_plat_probe(struct platform_device *pdev, struct device *sysdev, const s
+ 			goto put_usb3_hcd;
+ 	}
+ 
++	if (wakeup_irq > 0) {
++		ret = dev_pm_set_dedicated_wake_irq_reverse(&pdev->dev, wakeup_irq);
++		if (ret) {
++			dev_err(&pdev->dev, "set wakeup irq %d failed\n", wakeup_irq);
++			goto dealloc_usb3_hcd;
++		}
++		dev_info(&pdev->dev, "%swakeup irq %d\n",
++			 wakeup_from_gpio ? "ACPI GpioInt " : "", wakeup_irq);
++
++		/*
++		 * Firmware marked the wake line as wake-capable, so the
++		 * controller should be able to wake the system without
++		 * userspace having to enable it first.
++		 */
++		if (wakeup_capable) {
++			ret = device_init_wakeup(&pdev->dev, true);
++			if (ret) {
++				dev_err(&pdev->dev, "enable wakeup failed: %d\n", ret);
++				device_init_wakeup(&pdev->dev, false);
++				dev_pm_clear_wake_irq(&pdev->dev);
++				goto dealloc_usb3_hcd;
++			}
++		}
++	}
++
+ 	device_enable_async_suspend(&pdev->dev);
+ 	pm_runtime_put_noidle(&pdev->dev);
+ 
+@@ -360,9 +458,20 @@ int xhci_plat_probe(struct platform_device *pdev, struct device *sysdev, const s
+ 	 * runtime pm using power/control in sysfs.
+ 	 */
+ 	pm_runtime_forbid(&pdev->dev);
++	if (priv && priv->is_mtk_v2) {
++		/*
++		 * Runtime PM is unsupported until Power Wrap can report an
++		 * authoritative final state after a transition failure. Keep
++		 * system sleep enabled, but prevent userspace from enabling the
++		 * unsafe runtime suspend path through power/control.
++		 */
++		pm_runtime_disable(&pdev->dev);
++	}
+ 
+ 	return 0;
+ 
++dealloc_usb3_hcd:
++	usb_remove_hcd(xhci->shared_hcd);
+ 
+ put_usb3_hcd:
+ 	usb_put_hcd(xhci->shared_hcd);
+@@ -373,6 +482,12 @@ int xhci_plat_probe(struct platform_device *pdev, struct device *sysdev, const s
+ disable_usb_phy:
+ 	usb_phy_shutdown(hcd->usb_phy);
+ 
++free_rscs:
++	if (mtk_hw_prepared)
++		xhci_mtk_release_hw(xhci, true);
++	if (priv && priv->is_mtk_v2)
++		xhci_mtk_free_resources(pdev, xhci);
++
+ disable_clk:
+ 	clk_disable_unprepare(xhci->clk);
+ 
+@@ -424,14 +539,41 @@ static int xhci_generic_plat_probe(struct platform_device *pdev)
+ 			return ret;
+ 	}
+ 
+-	if (pdev->dev.of_node)
+-		priv_match = of_device_get_match_data(&pdev->dev);
+-	else
++	priv_match = device_get_match_data(&pdev->dev);
++	if (!priv_match)
+ 		priv_match = dev_get_platdata(&pdev->dev);
+ 
+ 	return xhci_plat_probe(pdev, sysdev, priv_match);
+ }
+ 
++static void xhci_plat_hc_died(struct xhci_hcd *xhci, bool hw_accessible)
++{
++	struct usb_hcd *hcd = xhci_to_hcd(xhci);
++
++	/*
++	 * Make the host dead and update accessibility under the same lock.  This
++	 * keeps unlink and timeout paths from touching registers while an IRQ
++	 * which passed usb_hcd_irq()'s accessibility check is synchronized.
++	 */
++	spin_lock_irq(&xhci->lock);
++	if (hw_accessible) {
++		set_bit(HCD_FLAG_HW_ACCESSIBLE, &hcd->flags);
++		if (xhci->shared_hcd)
++			set_bit(HCD_FLAG_HW_ACCESSIBLE,
++				&xhci->shared_hcd->flags);
++	} else {
++		clear_bit(HCD_FLAG_HW_ACCESSIBLE, &hcd->flags);
++		if (xhci->shared_hcd)
++			clear_bit(HCD_FLAG_HW_ACCESSIBLE,
++				  &xhci->shared_hcd->flags);
++	}
++	xhci_hc_died(xhci);
++	spin_unlock_irq(&xhci->lock);
++
++	if (hcd->irq > 0)
++		synchronize_irq(hcd->irq);
++}
++
+ void xhci_plat_remove(struct platform_device *dev)
+ {
+ 	struct usb_hcd	*hcd = platform_get_drvdata(dev);
+@@ -439,28 +581,61 @@ void xhci_plat_remove(struct platform_device *dev)
+ 	struct clk *clk = xhci->clk;
+ 	struct clk *reg_clk = xhci->reg_clk;
+ 	struct usb_hcd *shared_hcd = xhci->shared_hcd;
++	struct xhci_plat_priv *priv = hcd_to_xhci_priv(hcd);
++	bool mtk_hw_accessible = true;
++	bool mtk_host_suspended = false;
++	int ret;
+ 
+ 	xhci->xhc_state |= XHCI_STATE_REMOVING;
+ 	pm_runtime_get_sync(&dev->dev);
++	if (priv->is_mtk_v2) {
++		mtk_hw_accessible = HCD_HW_ACCESSIBLE(hcd);
++		if (!mtk_hw_accessible) {
++			mtk_host_suspended = true;
++			ret = xhci_mtk_exit_lps(xhci);
++			if (ret) {
++				dev_warn(&dev->dev,
++					 "failed to recover D0 for removal (%d)\n",
++					 ret);
++			} else {
++				mtk_hw_accessible = true;
++			}
++		}
++		if (mtk_host_suspended)
++			xhci_plat_hc_died(xhci, mtk_hw_accessible);
++	}
++
++	if (priv->is_mtk_v2) {
++		dev_pm_clear_wake_irq(&dev->dev);
++		device_init_wakeup(&dev->dev, false);
++	}
+ 
+ 	if (shared_hcd) {
+ 		usb_remove_hcd(shared_hcd);
+ 		xhci->shared_hcd = NULL;
+ 	}
+ 
+-	usb_phy_shutdown(hcd->usb_phy);
++	if (!priv->is_mtk_v2 || mtk_hw_accessible)
++		usb_phy_shutdown(hcd->usb_phy);
+ 
+ 	usb_remove_hcd(hcd);
+ 
+ 	if (shared_hcd)
+ 		usb_put_hcd(shared_hcd);
+ 
++	if (priv->is_mtk_v2) {
++		xhci_mtk_release_hw(xhci, mtk_hw_accessible);
++		xhci_mtk_free_resources(dev, xhci);
++	}
++
+ 	clk_disable_unprepare(clk);
+ 	clk_disable_unprepare(reg_clk);
+ 	reset_control_assert(xhci->reset);
++
+ 	usb_put_hcd(hcd);
+ 
+-	pm_runtime_disable(&dev->dev);
++	if (pm_runtime_enabled(&dev->dev))
++		pm_runtime_disable(&dev->dev);
+ 	pm_runtime_put_noidle(&dev->dev);
+ 	pm_runtime_set_suspended(&dev->dev);
+ }
+@@ -470,10 +645,16 @@ static int xhci_plat_suspend_common(struct device *dev)
+ {
+ 	struct usb_hcd	*hcd = dev_get_drvdata(dev);
+ 	struct xhci_hcd	*xhci = hcd_to_xhci(hcd);
+-	int ret;
++	struct xhci_plat_priv *priv = hcd_to_xhci_priv(hcd);
++	int ret, rollback_ret;
+ 
+-	if (pm_runtime_suspended(dev))
+-		pm_runtime_resume(dev);
++	if (pm_runtime_suspended(dev)) {
++		ret = pm_runtime_resume(dev);
++		if (ret < 0)
++			return ret;
++	}
++	if (priv->is_mtk_v2 && !HCD_HW_ACCESSIBLE(hcd))
++		return -ESHUTDOWN;
+ 
+ 	ret = xhci_priv_suspend_quirk(hcd);
+ 	if (ret)
+@@ -486,6 +667,19 @@ static int xhci_plat_suspend_common(struct device *dev)
+ 	if (ret)
+ 		return ret;
+ 
++	if (priv->is_mtk_v2) {
++		ret = xhci_mtk_enter_lps(xhci);
++		if (ret) {
++			rollback_ret = xhci_resume(xhci, false, false);
++			if (rollback_ret) {
++				xhci_plat_hc_died(xhci, true);
++				dev_err(dev, "failed to roll back xHCI suspend (%d)\n",
++					rollback_ret);
++			}
++			return ret;
++		}
++	}
++
+ 	if (!device_may_wakeup(dev) && (xhci->quirks & XHCI_SUSPEND_RESUME_CLKS)) {
+ 		clk_disable_unprepare(xhci->clk);
+ 		clk_disable_unprepare(xhci->reg_clk);
+@@ -532,24 +726,45 @@ static int xhci_plat_resume_common(struct device *dev, bool power_lost)
+ 		}
+ 	}
+ 
++	if (priv->is_mtk_v2) {
++		ret = xhci_mtk_exit_lps(xhci);
++		if (ret)
++			goto hc_inaccessible;
++	}
++
++	/*
++	 * System PM clears its suspended bookkeeping before invoking this
++	 * callback and does not restore it on error.  Once the platform low-power
++	 * exit succeeds, do not re-enter low power on later errors because
++	 * subsequent callbacks may access the host registers.
++	 */
+ 	ret = xhci_priv_resume_quirk(hcd);
+ 	if (ret)
+ 		goto disable_clks;
+ 
+ 	ret = xhci_resume(xhci, power_lost || priv->power_lost, false);
+-	if (ret)
++	if (ret) {
++		if (priv->is_mtk_v2)
++			xhci_plat_hc_died(xhci, true);
+ 		goto disable_clks;
++	}
+ 
+ 	ret = xhci_priv_post_resume_quirk(hcd);
+ 	if (ret)
+ 		goto disable_clks;
+ 
+-	pm_runtime_disable(dev);
+-	pm_runtime_set_active(dev);
+-	pm_runtime_enable(dev);
++	if (priv->is_mtk_v2) {
++		pm_runtime_set_active(dev);
++	} else {
++		pm_runtime_disable(dev);
++		pm_runtime_set_active(dev);
++		pm_runtime_enable(dev);
++	}
+ 
+ 	return 0;
+ 
++hc_inaccessible:
++	xhci_plat_hc_died(xhci, false);
+ disable_clks:
+ 	if (!device_may_wakeup(dev) && (xhci->quirks & XHCI_SUSPEND_RESUME_CLKS)) {
+ 		clk_disable_unprepare(xhci->clk);
+@@ -587,19 +802,31 @@ static int __maybe_unused xhci_plat_runtime_suspend(struct device *dev)
+ {
+ 	struct usb_hcd  *hcd = dev_get_drvdata(dev);
+ 	struct xhci_hcd *xhci = hcd_to_xhci(hcd);
++	struct xhci_plat_priv *priv = hcd_to_xhci_priv(hcd);
+ 	int ret;
+ 
++	if (priv->is_mtk_v2)
++		return -EOPNOTSUPP;
++
+ 	ret = xhci_priv_suspend_quirk(hcd);
+ 	if (ret)
+ 		return ret;
+ 
+-	return xhci_suspend(xhci, true);
++	ret = xhci_suspend(xhci, true);
++	if (ret)
++		return ret;
++
++	return 0;
+ }
+ 
+ static int __maybe_unused xhci_plat_runtime_resume(struct device *dev)
+ {
+ 	struct usb_hcd  *hcd = dev_get_drvdata(dev);
+ 	struct xhci_hcd *xhci = hcd_to_xhci(hcd);
++	struct xhci_plat_priv *priv = hcd_to_xhci_priv(hcd);
++
++	if (priv->is_mtk_v2)
++		return -EOPNOTSUPP;
+ 
+ 	return xhci_resume(xhci, false, true);
+ }
+@@ -619,9 +846,20 @@ const struct dev_pm_ops xhci_plat_pm_ops = {
+ EXPORT_SYMBOL_GPL(xhci_plat_pm_ops);
+ 
+ #ifdef CONFIG_ACPI
++#if IS_ENABLED(CONFIG_USB_XHCI_MTK_V2)
++static const struct xhci_plat_priv xhci_plat_mtk_v2 = {
++	.quirks = XHCI_DELAY_BEFORE_CRS,
++	.is_mtk_v2 = 1,
++};
++#endif
++
+ static const struct acpi_device_id usb_xhci_acpi_match[] = {
+ 	/* XHCI-compliant USB Controller */
+ 	{ "PNP0D10", },
++#if IS_ENABLED(CONFIG_USB_XHCI_MTK_V2)
++	{ "NVDA8000", (kernel_ulong_t)&xhci_plat_mtk_v2, },
++	{ "NVDA8001", (kernel_ulong_t)&xhci_plat_mtk_v2, },
++#endif
+ 	{ "PNP0D15", },
+ 	{ }
+ };
+diff --git a/drivers/usb/host/xhci-plat.h b/drivers/usb/host/xhci-plat.h
+index 00751d851..b04308c3e 100644
+--- a/drivers/usb/host/xhci-plat.h
++++ b/drivers/usb/host/xhci-plat.h
+@@ -8,6 +8,8 @@
+ #ifndef _XHCI_PLAT_H
+ #define _XHCI_PLAT_H
+ 
++#include "xhci-mtk-v2.h"
++
+ struct device;
+ struct platform_device;
+ struct usb_hcd;
+@@ -17,11 +19,22 @@ struct xhci_plat_priv {
+ 	unsigned long long quirks;
+ 	bool power_lost;
+ 	unsigned sideband_at_suspend:1;
++	unsigned is_mtk_v2:1;
+ 	void (*plat_start)(struct usb_hcd *);
+ 	int (*init_quirk)(struct usb_hcd *);
+ 	int (*suspend_quirk)(struct usb_hcd *);
+ 	int (*resume_quirk)(struct usb_hcd *);
+ 	int (*post_resume_quirk)(struct usb_hcd *);
++	struct device *dev;
++	void __iomem *ippc_base;
++	void __iomem *ext_mac_base;
++	void *pwrap_cfg;                /* power wrap scmi configuration */
++	struct acpi_buffer acpi_path;   /* ACPI name */
++	struct usb3_sphy sphy;
++	u64 uid;
++	u32 u2port_cnt;
++	u32 u3port_cnt;
++	u32 u3port_disable_mask;
+ };
+ 
+ #define hcd_to_xhci_priv(h) ((struct xhci_plat_priv *)hcd_to_xhci(h)->priv)
+diff --git a/drivers/usb/host/xhci-ring.c b/drivers/usb/host/xhci-ring.c
+index 2a8585581..7a5ef67ea 100644
+--- a/drivers/usb/host/xhci-ring.c
++++ b/drivers/usb/host/xhci-ring.c
+@@ -1464,6 +1464,7 @@ void xhci_hc_died(struct xhci_hcd *xhci)
+ 	if (notify)
+ 		usb_hc_died(xhci_to_hcd(xhci));
+ }
++EXPORT_SYMBOL_GPL(xhci_hc_died);
+ 
+ /*
+  * When we get a completion for a Set Transfer Ring Dequeue Pointer command,
+@@ -3076,11 +3077,13 @@ static int xhci_handle_event_trb(struct xhci_hcd *xhci, struct xhci_interrupter
+ 		else
+ 			xhci_warn(xhci, "ERROR unknown event type %d\n", trb_type);
+ 	}
+-	/* Any of the above functions may drop and re-acquire the lock, so check
+-	 * to make sure a watchdog timer didn't mark the host as non-responsive.
++	/*
++	 * Any of the above functions may drop and re-acquire the lock.  Stop if
++	 * suspend or failed recovery made the controller inaccessible meanwhile.
+ 	 */
+-	if (xhci->xhc_state & XHCI_STATE_DYING) {
+-		xhci_dbg(xhci, "xHCI host dying, returning from event handler.\n");
++	if (!HCD_HW_ACCESSIBLE(xhci_to_hcd(xhci)) ||
++	    xhci->xhc_state & XHCI_STATE_DYING) {
++		xhci_dbg(xhci, "xHCI host inaccessible, returning from event handler.\n");
+ 		return -ENODEV;
+ 	}
+ 
+@@ -3147,6 +3150,9 @@ static int xhci_handle_events(struct xhci_hcd *xhci, struct xhci_interrupter *ir
+ 	int err = 0;
+ 	u64 temp;
+ 
++	if (!HCD_HW_ACCESSIBLE(xhci_to_hcd(xhci)))
++		return -ENODEV;
++
+ 	xhci_clear_interrupt_pending(ir);
+ 
+ 	/* Event ring hasn't been allocated yet. */
+@@ -3159,7 +3165,7 @@ static int xhci_handle_events(struct xhci_hcd *xhci, struct xhci_interrupter *ir
+ 	    xhci->xhc_state & XHCI_STATE_HALTED) {
+ 		xhci_dbg(xhci, "xHCI dying, ignoring interrupt. Shouldn't IRQs be disabled?\n");
+ 
+-		/* Clear the event handler busy flag (RW1C) */
++		/* Clear the event handler busy flag (RW1C). */
+ 		temp = xhci_read_64(xhci, &ir->ir_set->erst_dequeue);
+ 		xhci_write_64(xhci, temp | ERST_EHB, &ir->ir_set->erst_dequeue);
+ 		return -ENODEV;
+@@ -3169,6 +3175,15 @@ static int xhci_handle_events(struct xhci_hcd *xhci, struct xhci_interrupter *ir
+ 	while (unhandled_event_trb(ir->event_ring)) {
+ 		if (!skip_events)
+ 			err = xhci_handle_event_trb(xhci, ir, ir->event_ring->dequeue);
++		if (err) {
++			/*
++			 * The event was consumed before the controller became
++			 * inaccessible. Advance only the software dequeue pointer;
++			 * updating ERDP below would access unavailable hardware.
++			 */
++			inc_deq(xhci, ir->event_ring);
++			return err;
++		}
+ 
+ 		/*
+ 		 * If half a segment of events have been handled in one go then
+@@ -3186,8 +3201,6 @@ static int xhci_handle_events(struct xhci_hcd *xhci, struct xhci_interrupter *ir
+ 		/* Update SW event ring dequeue pointer */
+ 		inc_deq(xhci, ir->event_ring);
+ 
+-		if (err)
+-			break;
+ 	}
+ 
+ 	xhci_update_erst_dequeue(xhci, ir, true);
+@@ -3238,6 +3251,12 @@ irqreturn_t xhci_irq(struct usb_hcd *hcd)
+ 	u32 status;
+ 
+ 	spin_lock(&xhci->lock);
++	/* Recheck after taking the lock to close the accessibility TOCTOU. */
++	if (unlikely(HCD_DEAD(hcd) || !HCD_HW_ACCESSIBLE(hcd))) {
++		ret = IRQ_NONE;
++		goto out;
++	}
++
+ 	/* Check if the xHC generated the interrupt, or the irq is shared */
+ 	status = readl(&xhci->op_regs->status);
+ 	if (status == ~(u32)0) {
+diff --git a/drivers/usb/host/xhci.c b/drivers/usb/host/xhci.c
+index c5000b82b..81ffab79e 100644
+--- a/drivers/usb/host/xhci.c
++++ b/drivers/usb/host/xhci.c
+@@ -691,7 +691,11 @@ void xhci_stop(struct usb_hcd *hcd)
+ {
+ 	u32 temp;
+ 	struct xhci_hcd *xhci = hcd_to_xhci(hcd);
+-	struct xhci_interrupter *ir = xhci->interrupters[0];
++	struct xhci_interrupter *ir = NULL;
++	bool hw_accessible;
++
++	if (xhci->interrupters)
++		ir = xhci->interrupters[0];
+ 
+ 	mutex_lock(&xhci->mutex);
+ 
+@@ -701,13 +705,17 @@ void xhci_stop(struct usb_hcd *hcd)
+ 		return;
+ 	}
+ 
++	hw_accessible = HCD_HW_ACCESSIBLE(hcd);
++
+ 	xhci_remove_dbc_dev(xhci);
+ 
+ 	spin_lock_irq(&xhci->lock);
+ 	xhci->xhc_state |= XHCI_STATE_HALTED;
+ 	xhci->cmd_ring_state = CMD_RING_STATE_STOPPED;
+-	xhci_halt(xhci);
+-	xhci_reset(xhci, XHCI_RESET_SHORT_USEC);
++	if (hw_accessible) {
++		xhci_halt(xhci);
++		xhci_reset(xhci, XHCI_RESET_SHORT_USEC);
++	}
+ 	spin_unlock_irq(&xhci->lock);
+ 
+ 	/* Deleting Compliance Mode Recovery Timer */
+@@ -722,18 +730,22 @@ void xhci_stop(struct usb_hcd *hcd)
+ 	if (xhci->quirks & XHCI_AMD_PLL_FIX)
+ 		usb_amd_dev_put();
+ 
+-	xhci_dbg_trace(xhci, trace_xhci_dbg_init,
+-			"// Disabling event ring interrupts");
+-	temp = readl(&xhci->op_regs->status);
+-	writel((temp & ~0x1fff) | STS_EINT, &xhci->op_regs->status);
+-	xhci_disable_interrupter(xhci, ir);
++	if (hw_accessible) {
++		xhci_dbg_trace(xhci, trace_xhci_dbg_init,
++			       "// Disabling event ring interrupts");
++		temp = readl(&xhci->op_regs->status);
++		writel((temp & ~0x1fff) | STS_EINT, &xhci->op_regs->status);
++		if (ir)
++			xhci_disable_interrupter(xhci, ir);
++	}
+ 
+ 	xhci_dbg_trace(xhci, trace_xhci_dbg_init, "cleaning up memory");
+ 	xhci_mem_cleanup(xhci);
+ 	xhci_debugfs_exit(xhci);
+-	xhci_dbg_trace(xhci, trace_xhci_dbg_init,
+-			"xhci_stop completed - status = %x",
+-			readl(&xhci->op_regs->status));
++	if (hw_accessible)
++		xhci_dbg_trace(xhci, trace_xhci_dbg_init,
++			       "%s completed - status = %x", __func__,
++			       readl(&xhci->op_regs->status));
+ 	mutex_unlock(&xhci->mutex);
+ }
+ EXPORT_SYMBOL_GPL(xhci_stop);
+@@ -750,8 +762,9 @@ EXPORT_SYMBOL_GPL(xhci_stop);
+ void xhci_shutdown(struct usb_hcd *hcd)
+ {
+ 	struct xhci_hcd *xhci = hcd_to_xhci(hcd);
++	bool hw_accessible = HCD_HW_ACCESSIBLE(hcd);
+ 
+-	if (xhci->quirks & XHCI_SPURIOUS_REBOOT)
++	if (hw_accessible && (xhci->quirks & XHCI_SPURIOUS_REBOOT))
+ 		usb_disable_xhci_ports(to_pci_dev(hcd->self.sysdev));
+ 
+ 	/* Don't poll the roothubs after shutdown. */
+@@ -765,6 +778,11 @@ void xhci_shutdown(struct usb_hcd *hcd)
+ 		timer_delete_sync(&xhci->shared_hcd->rh_timer);
+ 	}
+ 
++	if (!hw_accessible) {
++		xhci_dbg(xhci, "skip shutdown of inaccessible hardware\n");
++		return;
++	}
++
+ 	spin_lock_irq(&xhci->lock);
+ 	xhci_halt(xhci);
+ 
+@@ -1124,6 +1142,13 @@ int xhci_resume(struct xhci_hcd *xhci, bool power_lost, bool is_auto_resume)
+ 		xhci_restore_registers(xhci);
+ 		/* step 2: initialize command ring buffer */
+ 		xhci_set_cmd_ring_deq(xhci);
++		if (xhci->quirks & XHCI_DELAY_BEFORE_CRS) {
++			/*
++			 * Allow DRAM reads triggered by register restoration to
++			 * complete before setting CRS.
++			 */
++			mdelay(2);
++		}
+ 		/* step 3: restore state and start state*/
+ 		/* step 3: set CRS flag */
+ 		command = readl(&xhci->op_regs->command);
+@@ -1789,9 +1814,13 @@ static int xhci_urb_dequeue(struct usb_hcd *hcd, struct urb *urb, int status)
+ 	if (!ep || !ep_ring)
+ 		goto err_giveback;
+ 
++	/* Failed platform recovery marks the host dead and drains its URBs. */
++	if (xhci->xhc_state & XHCI_STATE_DYING)
++		goto done;
++
+ 	/* If xHC is dead take it down and return ALL URBs in xhci_hc_died() */
+ 	temp = readl(&xhci->op_regs->status);
+-	if (temp == ~(u32)0 || xhci->xhc_state & XHCI_STATE_DYING) {
++	if (temp == ~(u32)0) {
+ 		xhci_hc_died(xhci);
+ 		goto done;
+ 	}
+@@ -3738,6 +3767,11 @@ static int xhci_alloc_streams(struct usb_hcd *hcd, struct usb_device *udev,
+ 	if (ret < 0)
+ 		goto cleanup;
+ 
++	if (xhci->quirks & XHCI_NVIDIA_MT8901_HOST) {
++		xhci_hub_control(hcd, SetPortFeature, USB_PORT_FEAT_U1_TIMEOUT, 0, NULL, 0);
++		xhci_hub_control(hcd, SetPortFeature, USB_PORT_FEAT_U2_TIMEOUT, 0, NULL, 0);
++	}
++
+ 	spin_lock_irqsave(&xhci->lock, flags);
+ 	for (i = 0; i < num_eps; i++) {
+ 		ep_index = xhci_get_endpoint_index(&eps[i]->desc);
+@@ -4157,10 +4191,15 @@ int xhci_disable_slot(struct xhci_hcd *xhci, u32 slot_id)
+ 	xhci_debugfs_remove_slot(xhci, slot_id);
+ 
+ 	spin_lock_irqsave(&xhci->lock, flags);
+-	/* Don't disable the slot if the host controller is dead. */
++	/* Don't disable the slot if the host is inaccessible or dead. */
++	if (!HCD_HW_ACCESSIBLE(xhci_to_hcd(xhci)) ||
++	    xhci->xhc_state & (XHCI_STATE_DYING | XHCI_STATE_HALTED)) {
++		spin_unlock_irqrestore(&xhci->lock, flags);
++		xhci_free_command(xhci, command);
++		return -ENODEV;
++	}
+ 	state = readl(&xhci->op_regs->status);
+-	if (state == 0xffffffff || (xhci->xhc_state & XHCI_STATE_DYING) ||
+-			(xhci->xhc_state & XHCI_STATE_HALTED)) {
++	if (state == 0xffffffff) {
+ 		spin_unlock_irqrestore(&xhci->lock, flags);
+ 		xhci_free_command(xhci, command);
+ 		return -ENODEV;
+@@ -4675,6 +4714,9 @@ static int xhci_set_usb2_hardware_lpm(struct usb_hcd *hcd,
+ 	int		hird, exit_latency;
+ 	int		ret;
+ 
++	if (!HCD_HW_ACCESSIBLE(hcd))
++		return -ESHUTDOWN;
++
+ 	if (xhci->quirks & XHCI_HW_LPM_DISABLE)
+ 		return -EPERM;
+ 
+@@ -5583,6 +5625,7 @@ static void xhci_clear_tt_buffer_complete(struct usb_hcd *hcd,
+ {
+ 	struct xhci_hcd *xhci;
+ 	struct usb_device *udev;
++	struct xhci_virt_device *vdev;
+ 	unsigned int slot_id;
+ 	unsigned int ep_index;
+ 	unsigned long flags;
+@@ -5593,9 +5636,17 @@ static void xhci_clear_tt_buffer_complete(struct usb_hcd *hcd,
+ 	udev = (struct usb_device *)ep->hcpriv;
+ 	slot_id = udev->slot_id;
+ 	ep_index = xhci_get_endpoint_index(&ep->desc);
++	vdev = xhci->devs[slot_id];
+ 
+-	xhci->devs[slot_id]->eps[ep_index].ep_state &= ~EP_CLEARING_TT;
+-	xhci_ring_doorbell_for_active_rings(xhci, slot_id, ep_index);
++	if (!vdev)
++		goto out;
++
++	vdev->eps[ep_index].ep_state &= ~EP_CLEARING_TT;
++	if (HCD_HW_ACCESSIBLE(hcd) &&
++	    !(xhci->xhc_state & XHCI_STATE_DYING))
++		xhci_ring_doorbell_for_active_rings(xhci, slot_id, ep_index);
++
++out:
+ 	spin_unlock_irqrestore(&xhci->lock, flags);
+ }
+ 
+diff --git a/drivers/usb/host/xhci.h b/drivers/usb/host/xhci.h
+index c7bfa7f02..6e76dd9d1 100644
+--- a/drivers/usb/host/xhci.h
++++ b/drivers/usb/host/xhci.h
+@@ -1647,6 +1647,8 @@ struct xhci_hcd {
+ #define XHCI_CDNS_SCTX_QUIRK	BIT_ULL(48)
+ #define XHCI_ETRON_HOST	BIT_ULL(49)
+ #define XHCI_LIMIT_ENDPOINT_INTERVAL_9 BIT_ULL(50)
++#define XHCI_NVIDIA_MT8901_HOST		BIT_ULL(51)
++#define XHCI_DELAY_BEFORE_CRS		BIT_ULL(52)
+ 
+ 	unsigned int		num_active_eps;
+ 	unsigned int		limit_active_eps;
+diff --git a/drivers/usb/typec/ucsi/ucsi_acpi.c b/drivers/usb/typec/ucsi/ucsi_acpi.c
+index 2421a92ec..615417404 100644
+--- a/drivers/usb/typec/ucsi/ucsi_acpi.c
++++ b/drivers/usb/typec/ucsi/ucsi_acpi.c
+@@ -242,6 +242,54 @@ static const struct dmi_system_id ucsi_acpi_quirks[] = {
+ 	{ }
+ };
+ 
++/*
++ * NVIDIA vendor extension for GB10 platforms: the firmware exposes an EC
++ * control path to disable USB4 through a vendor _DSM on the UCSI device.
++ * The presence check via acpi_check_dsm() gates it so non-GB10
++ * UCSI hardware is unaffected.
++ */
++static void ucsi_acpi_nvidia_disable_usb4_gb10(struct ucsi_acpi *ua)
++{
++	static const guid_t nvidia_usb4_dsm_guid =
++		GUID_INIT(0x58ee92f1, 0x76ca, 0x48da,
++			  0x92, 0xf0, 0xd5, 0x48, 0xe8, 0x3e, 0x80, 0xea);
++	const u32 rev = 0;
++	const u32 fn_disable = 2;
++	acpi_handle handle = ACPI_HANDLE(ua->dev);
++	union acpi_object *out;
++
++	if (!acpi_check_dsm(handle, &nvidia_usb4_dsm_guid, rev,
++			    1u << fn_disable))
++		return;
++
++	out = acpi_evaluate_dsm(handle, &nvidia_usb4_dsm_guid, rev,
++				fn_disable, NULL);
++	if (!out) {
++		dev_warn(ua->dev, "NVIDIA USB4 disable _DSM: evaluation failed\n");
++		return;
++	}
++
++	if (out->type == ACPI_TYPE_BUFFER && out->buffer.length >= 1)
++		dev_info(ua->dev, "NVIDIA USB4 disable _DSM: returned 0x%02x (%s)\n",
++			 out->buffer.pointer[0],
++			 out->buffer.pointer[0] == 1 ? "success" : "failure");
++	else
++		dev_warn(ua->dev, "NVIDIA USB4 disable _DSM: unexpected return type=%d len=%u\n",
++			 out->type,
++			 out->type == ACPI_TYPE_BUFFER ? out->buffer.length : 0);
++
++	ACPI_FREE(out);
++}
++
++/*
++ * Vendor-specific quirks that must run before UCSI async work is queued,
++ * on both cold probe and resume.
++ */
++static void ucsi_acpi_apply_vendor_quirks(struct ucsi_acpi *ua)
++{
++	ucsi_acpi_nvidia_disable_usb4_gb10(ua);
++}
++
+ static void ucsi_acpi_notify(acpi_handle handle, u32 event, void *data)
+ {
+ 	struct ucsi_acpi *ua = data;
+@@ -307,6 +355,8 @@ static int ucsi_acpi_probe(struct platform_device *pdev)
+ 		return -ENODEV;
+ 	}
+ 
++	ucsi_acpi_apply_vendor_quirks(ua);
++
+ 	ret = ucsi_register(ua->ucsi);
+ 	if (ret) {
+ 		acpi_remove_notify_handler(ACPI_HANDLE(&pdev->dev),
+@@ -343,6 +393,8 @@ static int ucsi_acpi_resume(struct device *dev)
+ {
+ 	struct ucsi_acpi *ua = dev_get_drvdata(dev);
+ 
++	ucsi_acpi_apply_vendor_quirks(ua);
++
+ 	return ucsi_resume(ua->ucsi);
+ }
+ 
+diff --git a/include/linux/soc/mediatek/mtk-pwrap.h b/include/linux/soc/mediatek/mtk-pwrap.h
+new file mode 100644
+index 000000000..a3a517584
+--- /dev/null
++++ b/include/linux/soc/mediatek/mtk-pwrap.h
+@@ -0,0 +1,134 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Copyright (c) 2026 MediaTek Inc.
++ */
++#ifndef __MTK_PWRAP_PUBLIC_H__
++#define __MTK_PWRAP_PUBLIC_H__
++
++#include <linux/errno.h>
++#include <linux/types.h>
++
++struct device;
++
++/*
++ * Number of caller-supplied custom data words carried in a power control
++ * request. These are OR'd into scmi_config.data[SCMI_DEV_REQUEST][SCMI_DATA_01..03]
++ * before being handed to sspm_ci_set(), so the count matches the three
++ * trailing data words of the SCMI_DEV_REQUEST action slot.
++ */
++#define POWER_WRAP_SCMI_DATA_MAX_INDEX 3
++
++/*
++ * Power control request descriptor.
++ *
++ * A client driver that wants to send a power control command to SSPM
++ * allocates and fills one of these, then passes it to
++ * mtk_send_power_control_req(). @dev identifies the target device (used to
++ * resolve its ACPI path and, from there, its per-device SCMI config).
++ * @InBuffer must point to a struct power_cntl_scmi_data.
++ *
++ * The Out* / BytesReturned fields mirror the Windows IOCTL-style buffer
++ * contract this driver is ported from; they are reserved for future use.
++ */
++struct _power_cntrl_request {
++	struct device *dev;
++	void	*InBuffer;
++	size_t	 InBufferSize;
++	void	*OutBuffer;
++	size_t	 OutBufferSize;
++	size_t	 BytesReturned;
++};
++
++/*
++ * Payload the client places in _power_cntrl_request.InBuffer.
++ *
++ * @requestId    - OR'd into the SCMI_DATA_00 word (action id) of the request.
++ * @customdata[] - OR'd into the SCMI_DATA_01..03 words of the request.
++ */
++struct power_cntl_scmi_data {
++	u8	requestId;
++	u32	customdata[POWER_WRAP_SCMI_DATA_MAX_INDEX];
++};
++
++enum mtk_pwrap_dev_state {
++	DEV_STA_UNKNOWN = 0,
++	DEV_STA_D0,
++	DEV_STA_D1,
++	DEV_STA_D2,
++	DEV_STA_D3,
++	DEV_STA_MAX
++};
++
++enum mtk_pwrap_com_state {
++	COM_STA_L0 = 0,
++	COM_STA_L1,
++	COM_STA_L2,
++	COM_STA_L3,
++	COM_STA_MAX
++};
++
++#ifdef CONFIG_MTK_POWER_WRAP
++int mtk_send_power_control_req(struct _power_cntrl_request *pwrctlreq);
++int mtk_pwrap_dev_request(void *dev_ctrl);
++int mtk_pwrap_dev_remove(void *dev_ctrl);
++int mtk_pwrap_dev_suspend(void *dev_ctrl, u8 sys_trans);
++int mtk_pwrap_dev_resume(void *dev_ctrl, u8 sys_trans);
++int mtk_pwrap_com_idle(void *dev_ctrl, u8 com_idx);
++int mtk_pwrap_com_active(void *dev_ctrl, u8 com_idx);
++void *mtk_pwrap_dev_probe(const char *acpi_path);
++bool mtk_pwrap_dev_control_available(const char *acpi_path);
++bool mtk_pwrap_dev_supports_state_control(void *dev_ctrl);
++#else
++static inline int mtk_send_power_control_req(struct _power_cntrl_request *pwrctlreq)
++{
++	return -ENODEV;
++}
++
++static inline int mtk_pwrap_dev_request(void *dev_ctrl)
++{
++	return -ENODEV;
++}
++
++static inline int mtk_pwrap_dev_remove(void *dev_ctrl)
++{
++	return -ENODEV;
++}
++
++static inline int mtk_pwrap_dev_suspend(void *dev_ctrl, u8 sys_trans)
++{
++	return -ENODEV;
++}
++
++static inline int mtk_pwrap_dev_resume(void *dev_ctrl, u8 sys_trans)
++{
++	return -ENODEV;
++}
++
++static inline int mtk_pwrap_com_idle(void *dev_ctrl, u8 com_idx)
++{
++	return -ENODEV;
++}
++
++static inline int mtk_pwrap_com_active(void *dev_ctrl, u8 com_idx)
++{
++	return -ENODEV;
++}
++
++static inline void *mtk_pwrap_dev_probe(const char *acpi_path)
++{
++	return NULL;
++}
++
++static inline bool mtk_pwrap_dev_supports_state_control(void *dev_ctrl)
++{
++	return false;
++}
++
++static inline bool mtk_pwrap_dev_control_available(const char *acpi_path)
++{
++	return false;
++}
++
++#endif /* CONFIG_MTK_POWER_WRAP */
++
++#endif

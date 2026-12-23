@@ -1,0 +1,7 @@
+# Who the hello plugin greets.
+api:
+  namespace: hello
+  kind: Greeting
+  version: v1
+spec:
+  to: world

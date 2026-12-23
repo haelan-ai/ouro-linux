@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "facts"
+description = "Example plugin: facts about machines from an outside system, such as an inventory, published as state that config and agents read."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "facts"
+test = false
+bench = false
+
+[dependencies]
+config = { path = "../../../src/state/config" }
+controller = { path = "../../../src/state/controller" }
+store = { path = "../../../src/state/store" }
+
+[dev-dependencies]
+harness = { path = "../../../src/state/harness" }

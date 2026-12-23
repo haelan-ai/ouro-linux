@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "controllers"
+description = "What the node does: the programs that produce what their platform wants, networking, storage and time, and their own work, inference."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+path = "gateway.rs"
+doctest = false
+
+[dependencies]
+fetch = { path = "network/fetch", optional = true }
+checks = { path = "checks", optional = true }
+verity = { path = "storage/verity", optional = true }
+network = { path = "network", optional = true }
+time = { path = "time", optional = true }
+platform = { path = "../machine" }
+
+# The doors, one a feature: what a crate above names is what it builds.
+[features]
+checks = ["dep:checks"]
+fetch = ["dep:fetch"]
+network = ["dep:network"]
+time = ["dep:time"]
+verity = ["dep:verity"]

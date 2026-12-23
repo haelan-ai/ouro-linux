@@ -1,0 +1,10 @@
+description: "test program for init: asks PID 1 to shut down, then ignores SIGTERM, so init has to kill it"
+path: /bin/holdout
+user: 1106
+capability:
+  - KILL
+permission:
+  - r
+# The programs it connects to over a unix socket.
+reach:
+  - state

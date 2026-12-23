@@ -1,0 +1,14 @@
+# Llama 3.2 3B Instruct, quantized to Q4_K_M as GGUF by bartowski, from
+# Meta's release: https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF
+# at commit 5ab33fa94d1d04e903623ae72c95d1696f09f9e8.
+# Licence: the Llama 3.2 Community License Agreement,
+# https://huggingface.co/meta-llama/Llama-3.2-3B-Instruct/blob/main/LICENSE.txt
+api:
+  namespace: inference
+  kind: Model
+  version: v1
+  facet: configuration
+spec:
+  name: llama3.2-3b
+  sha256: 6c1a2b41161032677be168d354123594c0e6e67d2b9227c84f296ad037c728ff
+  url: https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/5ab33fa94d1d04e903623ae72c95d1696f09f9e8/Llama-3.2-3B-Instruct-Q4_K_M.gguf

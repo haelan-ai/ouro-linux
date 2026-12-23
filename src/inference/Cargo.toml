@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "reasoning"
+description = "The reason the machine exists: the models it runs, served to the programs that ask."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+path = "gateway.rs"
+doctest = false

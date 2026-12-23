@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: MPL-2.0
+
+// Running the models the node has loaded: the inference plugin serves it
+// on its own socket, and apid passes it on. Which models a node has is
+// config, inference.Model.v1, which names each one's URL and SHA-256.
+syntax = "proto3";
+
+package inference.v1;
+
+service Inference {
+  // The model's continuation of `prompt`, a token at a time as each is
+  // made. It ends at the model's end of text, after `tokens` tokens, or
+  // at the end of its context; ending the call stops it.
+  rpc Generate(GenerateRequest) returns (stream Token);
+  // A conversation with a loaded model: each Turn the caller sends is a
+  // person's turn, in the model's chat format, and the model's answer
+  // streams back as Replies, the last marking the end of its turn. The
+  // node keeps the conversation as it goes, so each turn costs only its
+  // own tokens; it holds the model until the call ends.
+  rpc Chat(stream Turn) returns (stream Reply);
+  // A seat at a loaded model, as long as the stream is open. The first
+  // message opens it, naming the model, and the seat answers with what the
+  // model is: its vocabulary. Each message after that feeds tokens, or
+  // text the seat turns into tokens, at a position, and the seat answers
+  // the likeliest tokens to come next; or only turns text into tokens.
+  // Feeding at an earlier position takes the seat back to there. The seat
+  // holds its place at the model while the stream is open; another asker
+  // waits for a place, and is told who holds them. Closing the stream gives
+  // the place back, and stops a feed under way.
+  rpc Seat(stream Feed) returns (stream Next);
+}
+
+message GenerateRequest {
+  // The model, by the name its inference.Model.v1 document gives it.
+  string model = 1;
+  string prompt = 2;
+  // The most tokens to make; 0 makes them until the context's end.
+  uint32 tokens = 3;
+  // 0 picks the likeliest token each time; above 0 picks at random, more
+  // freely the higher it is, from `seed`, so a seed repeats its text.
+  float temperature = 4;
+  uint64 seed = 5;
+  // The prompt is a person's turn in a chat: the node puts it in the
+  // model's chat format, and the model's turn ends the text.
+  bool chat = 6;
+}
+
+message Token {
+  // Its ID in the model's vocabulary.
+  uint32 id = 1;
+  // Its text, as bytes: one character can take several tokens.
+  bytes text = 2;
+}
+
+message Turn {
+  // In the first turn only: the model, by its name in config, and how to
+  // pick tokens, as for Generate.
+  string model = 1;
+  float temperature = 2;
+  uint64 seed = 3;
+  string text = 4;
+  // In the first turn only: the most tokens one answer may take before
+  // its turn is cut; 0 leaves it to the node.
+  uint32 tokens = 5;
+}
+
+message Reply {
+  // A token of the model's answer; unset in the Reply that ends the turn.
+  optional Token token = 1;
+  // The model's turn is over: the caller's is next.
+  bool end = 2;
+}
+
+message Feed {
+  // What the message does.
+  oneof what {
+    // Opens the seat at the model, by the name its inference.Model.v1
+    // document gives it: the first message, and only it.
+    string open = 1;
+    // Feeds tokens at a position.
+    Tokens tokens = 2;
+    // Feeds text at a position, turned into the model's tokens first.
+    Text text = 3;
+    // Turns text into the model's tokens, and feeds nothing.
+    Parts encode = 4;
+  }
+  // How many of the likeliest tokens to answer: 64 when 0; more than the
+  // vocabulary holds answers all of it.
+  uint32 count = 5;
+  // Answer every token's logit too, in the vocabulary's order.
+  bool all = 6;
+  // For `sum`: 0 leaves it out.
+  float temperature = 7;
+}
+
+message Tokens {
+  // Where they start, counting from 0: the seat keeps what it holds before
+  // this and forgets what it holds from here on.
+  uint32 position = 1;
+  // By their IDs in the model's vocabulary.
+  repeated uint32 ids = 2;
+}
+
+message Text {
+  // As for Tokens.
+  uint32 position = 1;
+  repeated Part parts = 2;
+}
+
+message Parts {
+  repeated Part parts = 1;
+}
+
+// A part of a text: a control token written in it is read as that token
+// unless the part is plain, and one spelled across two parts never is. A
+// part says which it is: one that leaves `plain` out is refused.
+message Part {
+  string text = 1;
+  optional bool plain = 2;
+}
+
+message Next {
+  // In the answer to the open only: what the model is.
+  optional Vocabulary vocabulary = 1;
+  // The tokens this message fed, or turned text into.
+  repeated uint32 tokens = 2;
+  // The likeliest tokens to come next, the highest first, ties to the
+  // lower ID.
+  repeated Candidate candidates = 3;
+  // The highest logit.
+  float max = 4;
+  // The sum over the whole vocabulary of exp((logit - max) / temperature),
+  // at the feed's temperature; 0 at temperature 0.
+  float sum = 5;
+  // With `all`: every token's logit, in the vocabulary's order.
+  repeated float logits = 6;
+  // Before the open's answer, while every place at the model is held: who
+  // holds them, and for how long.
+  string waiting = 7;
+}
+
+message Candidate {
+  uint32 id = 1;
+  float logit = 2;
+}
+
+message Vocabulary {
+  // Each token's bytes, in the vocabulary's order; empty for a control
+  // token.
+  repeated bytes pieces = 1;
+  // The control tokens, such as one that ends a turn, by ID.
+  repeated uint32 control = 2;
+  // The token that ends the text.
+  uint32 end = 3;
+  // The most tokens the seat holds: the model's context, as the node keeps
+  // it.
+  uint32 context = 4;
+  // The token a text starts with, where the model wants one, as Generate
+  // puts it before a prompt.
+  optional uint32 begin = 5;
+  // The model's chat template, the file's own text, as it gives it, where
+  // it gives one.
+  optional string template = 6;
+  // The file the seat runs, by its SHA-256 in hex, and where it runs: cpu
+  // or gpu. What a run on the seat ran on, as evidence.
+  string sha256 = 7;
+  string placement = 8;
+}

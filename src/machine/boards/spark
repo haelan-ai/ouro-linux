@@ -1,0 +1,58 @@
+# NVIDIA's DGX Spark (GB10), with its UEFI firmware: the hardware through
+# the firmware's ACPI tables, and the kernel's GB10 support from NVIDIA's
+# patches (kernel/patches/linux-gb10-*.patch).
+#
+# console=tty0: its console UART isn't brought out on the case, so the
+# console is the screen (the firmware's framebuffer) and a USB keyboard.
+# pci=pcie_bus_safe: each PCIe device's largest payload no larger than
+# its bridge's, as NVIDIA's own kernel line has it, for the ConnectX-7.
+# audit=1: the kernel's audit on, so Landlock's refusals are in the kernel's
+# log, naming the program, what it was refused and the path.
+# initcall_blacklist=power_wrap_init: the Power Wrap driver doesn't start,
+# as NVIDIA's own DGX OS boot line has it (which also names
+# tegra234_cbb_init, a driver we don't build), so the USB controllers stay
+# as the firmware left them, run as plain xHCI.
+# firmware_class.path=/extensions/cuda/firmware: where the kernel's
+# firmware loader looks first, the CUDA extension's, which carries the
+# GPU's GSP firmware, too large for the boot image; the driver asks for it
+# when the GPU is first opened, by then mounted.
+cmdline: console=tty0 pci=pcie_bus_safe audit=1 initcall_blacklist=power_wrap_init firmware_class.path=/extensions/cuda/firmware
+# The onboard 10 GbE chip's firmware, Realtek's RTL8127A (10ec:8127),
+# which mainline's r8169 asks for, with Realtek's license.
+firmware:
+  - path: rtl_nic/rtl8127a-1.fw
+    sha256: 6cddd9249565e7c7b900391fdadd356ac06de9b509cd68c5de0842ba90db30e0
+    license: LICENSE.r8169
+    license-sha256: f9689ba2640d61e7b4527ad84cbfa6a9f0ec11484e2c9f6b5500197e22c27ecd
+# NVIDIA's open GPU modules, nvidia and nvidia-uvm, as signed modules
+# (kernel/nvidia.sh). The GPU starts when it's first opened, from its GSP
+# firmware, which the CUDA extension carries.
+modules: nvidia
+# CUDA and the GPU helper, for model serving on the GPU, built for the
+# driver set above (extensions/cuda, DRIVER=nvidia): libcuda 580.196.07,
+# our kernels for GB10 (sm_121), and the GSP firmware.
+extension:
+  - cuda
+# Room for both slots' images, which will carry the GPU's modules, and
+# for CUDA with the GPU's firmware in either extensions half.
+partition:
+  boot: 512MiB
+  extensions-a: 1GiB
+  extensions-b: 1GiB
+  # The config and its history; an install can choose another size
+  # (--state-size).
+  state: 1GiB
+# What a person does in the firmware's setup (AMI Aptio; Del enters it)
+# to boot an install stick, in order: `ouro media write` shows these and
+# puts them on the stick.
+# The keys go in before the install: a node seals its disk keys to Secure
+# Boot's state on its first boot, so turning it on later means installing
+# again. Not yet tried on this firmware: the menu names are AMI's usual.
+setup:
+  - Press Del as it starts to enter setup.
+  - "Security, Secure Boot: Disabled, for one boot from the stick that only checks the machine; Save (F10)."
+  - "Save & Exit, Boot Override: pick the stick (\"UEFI: USB DISK 3.0\" or similar). F11's boot menu may not list it; Boot Override does."
+  - "The screen shows install mode and what the machine needs. Don't install yet: restart and press Del again."
+  - "Security, Secure Boot, Key Management: from the stick's keys/, set db (1-db.auth), then KEK (2-KEK.auth), then PK (3-PK.auth); compare each with keys/fingerprints. Secure Boot: Enabled; Save (F10)."
+  - "Save & Exit, Boot Override: the stick again. It starts now only because the organization's db signed it."
+  - Install it from your computer with the command and code its screen shows.

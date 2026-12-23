@@ -1,0 +1,40 @@
+# What init asks of the kernel, as each plugin's declaration does with its
+# `kernel` list: init has no declaration, since it is PID 1 and starts
+# the rest. An item is a config line, as in src/machine/kernel/config, or
+# `cmdline <option>`; `cargo xtask kernel` holds the kernel to them.
+#
+# Run from the initramfs, a static ELF.
+kernel:
+  - CONFIG_BLK_DEV_INITRD=y
+  - CONFIG_BINFMT_ELF=y
+  # What it mounts: /proc, /sys, /dev, /run, securityfs, efivarfs, cgroup2,
+  # pstore.
+  - CONFIG_PROC_FS=y
+  - CONFIG_SYSFS=y
+  - CONFIG_DEVTMPFS=y
+  - CONFIG_TMPFS=y
+  - CONFIG_SECURITYFS=y
+  - CONFIG_EFIVAR_FS=y
+  - CONFIG_PSTORE=y
+  # IMA's policy, which it writes once, appraising every program.
+  - CONFIG_IMA=y
+  - CONFIG_IMA_APPRAISE=y
+  # Each program's cgroup, with its memory, CPU and PID controllers.
+  - CONFIG_CGROUPS=y
+  - CONFIG_MEMCG=y
+  - CONFIG_CGROUP_SCHED=y
+  - CONFIG_FAIR_GROUP_SCHED=y
+  - CONFIG_CFS_BANDWIDTH=y
+  - CONFIG_CGROUP_PIDS=y
+  # Each program's Landlock sandbox.
+  - CONFIG_SECURITY_LANDLOCK=y
+  # The boot disk, by its GPT partitions' names in /sys; devices waited for
+  # through inotify; the kernel's messages from /dev/kmsg.
+  - CONFIG_EFI_PARTITION=y
+  - CONFIG_INOTIFY_USER=y
+  - CONFIG_PRINTK=y
+  # The lock (PCR 15), the watchdog it pets, and the modules it loads.
+  - CONFIG_TCG_TPM=y
+  - CONFIG_WATCHDOG=y
+  - CONFIG_WATCHDOG_CORE=y
+  - CONFIG_MODULES=y

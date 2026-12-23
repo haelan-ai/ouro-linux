@@ -1,0 +1,19 @@
+description: "the GPU helper, in the CUDA extension: runs a model on the Jetson's GPU a token at a time, for the inference plugin"
+path: /extensions/cuda/lib/ld-linux-aarch64.so.1
+args:
+  - "--library-path"
+  - /extensions/cuda/lib:/extensions/cuda/lib/nvidia
+  - /extensions/cuda/bin/gpu
+  - /extensions/cuda
+user: 1015
+group:
+  - gpu
+extension: cuda
+sandbox:
+  # Its own threads' names, /proc/<pid>/task/<tid>/comm: NVIDIA's CUDA driver
+  # names each thread it starts (glibc's pthread_setname_np writes that file
+  # for a thread other than the caller's) and gives up if refused.
+  - /proc/self/task
+kernel:
+  - CONFIG_UNIX=y
+  - CONFIG_PROC_FS=y

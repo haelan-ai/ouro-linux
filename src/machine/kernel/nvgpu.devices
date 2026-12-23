@@ -1,0 +1,21 @@
+# The devices of the Jetson's GPU driver set, nvgpu, which init gives the
+# GPU helper's group once the modules are loaded (src/machine/linux/drivers
+# says how this file reads). nvgpu.sh copies it into the image as
+# /lib/modules/devices. The list is still to be confirmed on the board.
+group: gpu
+# NVIDIA's memory manager and host1x's fences, which CUDA shares buffers
+# and waits through.
+grant:
+  - /dev/nvmap
+  - /dev/host1x-fence
+  # nvgpu's own nodes: its tree, and its legacy ones, which NVIDIA's
+  # userspace still opens (nvhost-ctrl-gpu, nvhost-gpu, and the rest ending
+  # -gpu).
+  - "/dev/nvgpu/igpu0/*"
+  - "/dev/nvhost-*-gpu"
+  # tegra-drm's, which CUDA finds the GPU by.
+  - "/dev/dri/renderD*"
+  - "/dev/dri/card*"
+# nvgpu goes on making its nodes after its module returns; its tree is
+# there once it has.
+ready: /dev/nvgpu/igpu0

@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "store"
+description = "The record store: typed records in memory, versioned writes, and watches."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[features]
+# Only test suites that construct a local store need to seed settings.
+fixtures = []
+
+[dependencies]
+# SHA-256, which the store names and checks things by.
+protocol = { path = "../../contract" }
+# The form records take: the store alone writes it.
+yaml = { path = "../yaml" }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+journal = { path = "../journal" }
+pki = { path = "../../machine/security/pki" }
+# The production listener consumes a complete, measured declaration set.
+plugin = { path = "../../machine/security/plugin" }
+release = { path = "../../machine/security/release" }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+prost = "0.14"
+tokio = { version = "1", default-features = false, features = ["rt", "net", "sync", "macros", "time", "rt-multi-thread"] }
+tokio-stream = { version = "0.1", default-features = false, features = ["net"] }
+tokio-rustls = { version = "0.26", default-features = false }
+tonic = { version = "0.14", default-features = false, features = ["transport", "codegen", "router", "server", "channel", "tls-aws-lc"] }
+tonic-prost = "0.14"
+tower = { version = "0.5.3", features = ["util"] }
+
+[build-dependencies]
+tonic-prost-build = "0.14"

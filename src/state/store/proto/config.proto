@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: MPL-2.0
+
+// Config: documents applied as one change, and read back.
+syntax = "proto3";
+
+package config.v1;
+
+import "store.proto";
+
+service Config {
+  // Routes each document to its namespace's owner, which judges it, and
+  // makes them active together only if every owner accepts.
+  rpc Apply(ApplyRequest) returns (Applied);
+  // The config kept across a reboot, put back in one step: every kept
+  // apply, in order, each with its signature and parent, which the intake
+  // checks on its own, then merges, so owners judge the config the node
+  // had, never a state between. Config's alone, at boot.
+  rpc Restore(KeptApplies) returns (Applied);
+  // The applied config, as one multi-document text.
+  rpc Read(ReadRequest) returns (Documents);
+}
+
+message KeptApplies {
+  repeated ApplyRequest applies = 1;
+}
+
+message ApplyRequest {
+  // Multi-document YAML.
+  string documents = 1;
+  // The apply's parent: the SHA-256, in lowercase hex, of the config the
+  // documents were edited from, as Read gave it (`store::parent`). The
+  // apply is refused if the applied config is no longer that, so an edit
+  // never replaces a change it didn't see, and a signed apply, whose
+  // signature covers its parent, can't be replayed onto a later config.
+  // Required on a signed apply, but for kinds whose owner marks them
+  // permanent, and config's replay at boot.
+  optional string parent = 2;
+  // Which namespace's config `parent` is; all of it when unset.
+  optional string parent_namespace = 3;
+  // The admin's signature over what `store::signed` makes of the parent
+  // and `documents` exactly as sent (UTF-8): ECDSA P-256 with SHA-256, in
+  // DER. A node whose anchors name a config CA takes no config without one.
+  optional bytes signature = 4;
+  // The certificate whose key made `signature`, in PEM, which the config CA
+  // in the node's anchors must have issued.
+  optional string signer = 5;
+  // The record this change follows, by address (<type>/<id>).
+  optional string memory = 6;
+  // An envelope's header (the `envelope` library's form), when this apply
+  // is one: `signature` is then over the header, which names `documents`,
+  // the envelope's content, by its SHA-256, and no parent is given.
+  optional string envelope = 7;
+}
+
+message Verdict {
+  // The document's ID, such as `network.Link.v1/eth0`.
+  string document = 1;
+  // Why its owner refused it; unset when accepted.
+  optional string rejection = 2;
+}
+
+message Applied {
+  bool committed = 1;
+  repeated Verdict verdicts = 2;
+  // Only an accepted request carries a live reservation. Reading either
+  // endpoint still requires the caller's current permissions.
+  store.v1.Reservation receipt = 3;
+  // True only for an accepted operation. The node retained the exact
+  // entry for history and will retry publishing it without reapplying.
+  // Even a published entry does not certify a disk write.
+  bool awaiting_publication = 4;
+}
+
+message ReadRequest {
+  // One namespace's, or all of it when unset.
+  optional string namespace = 1;
+}
+
+message Documents {
+  string text = 1;
+}

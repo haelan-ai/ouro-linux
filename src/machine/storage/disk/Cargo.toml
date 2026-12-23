@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "disk"
+description = "Which disk the node booted from, by what the firmware and the kernel say, and whether a partition is on it."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]

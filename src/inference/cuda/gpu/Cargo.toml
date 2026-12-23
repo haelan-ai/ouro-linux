@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "gpu"
+description = "The GPU helper, in the CUDA extension: loads a model from the models partition onto the Jetson's GPU and runs it a token at a time with our kernels, for the inference plugin, over the offload protocol."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "gpu"
+test = false
+bench = false
+
+[dependencies]
+platform = { path = "../../../machine", features = ["syscall"] }
+cuda = { path = "../../lib/cuda" }
+gguf = { path = "../../lib/gguf" }
+models = { path = "../../lib/models" }
+offload = { path = "../../lib/offload" }
+transformer = { path = "../../lib/transformer" }

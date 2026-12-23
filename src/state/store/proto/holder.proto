@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: MPL-2.0
+
+syntax = "proto3";
+
+package holder.v1;
+
+// What a program that holds files, each named by its SHA-256, serves on its
+// own socket (`store::holder_socket`), and api on the API port to the
+// cluster's affirming members, passing each call to the file's holder: a
+// file's chunk list, and ranges of the file.
+service Holder {
+  // The chunk list of the file named `sha256`.
+  rpc Chunks(File) returns (ChunkList);
+  // `length` bytes of it from `offset`, in pieces, in order.
+  rpc Read(Range) returns (stream Piece);
+}
+
+// A held file: a record of `type`, in `namespace`, a type published
+// `holding: yes`, whose ID is the file's SHA-256 in hex. api finds the
+// holder by them; the holder serves by `sha256` alone.
+message File {
+  string namespace = 1;
+  string type = 2;
+  bytes sha256 = 3;
+  // The member asking, by its name in the cluster, which api puts in from
+  // the session's certificate over anything the member sent, so a holder
+  // can serve each file only to the members it is for. Empty for a
+  // program on this node.
+  string member = 4;
+  // The asker's weight in the file's herd (`chunks::draw`), when it wants
+  // the file and no member holds it, from its own published facts; 0 when
+  // it isn't in the draw.
+  uint64 weight = 5;
+}
+
+// A file's chunks: its length, the size of each chunk but the last, and
+// each chunk's SHA-256, in order. Or, when the holder hasn't got the file
+// whole yet but it is coming, as while it fetches the file itself, no
+// chunks, and `coming` says why: ask again later. Or, when it hasn't got
+// the file and won't, no chunks, and `weight` says whether it wants it.
+message ChunkList {
+  uint64 length = 1;
+  uint64 size = 2;
+  repeated bytes digests = 3;
+  string coming = 4;
+  // When the holder hasn't got the file but wants it too, its weight in the
+  // file's herd, as the asker's; 0 when it doesn't want it.
+  uint64 weight = 5;
+}
+
+message Range {
+  File file = 1;
+  uint64 offset = 2;
+  uint64 length = 3;
+}
+
+message Piece {
+  bytes data = 1;
+}

@@ -1,0 +1,18 @@
+#!/bin/sh
+# SPDX-License-Identifier: MPL-2.0
+
+# The C compiler for the node: the official LLVM's clang, against musl's
+# headers. ring and aws-lc, the crypto under rustls, have C and assembly;
+# Rust's toolchain ships musl's objects but not its headers, so they come
+# from Alpine's musl-dev, the same musl release, unpacked once into
+# target/musl.
+set -e
+root="$(cd "$(dirname "$0")/.." && pwd)"
+sysroot="$root/target/musl"
+if [ ! -f "$sysroot/usr/include/stdlib.h" ]; then
+    mkdir -p "$sysroot"
+    docker run --rm --platform linux/arm64 -v "$sysroot:/sysroot" \
+        alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab \
+        sh -c 'apk add -q musl-dev linux-headers >/dev/null && cp -a /usr/include /sysroot/usr-include && mkdir -p /sysroot/usr && mv /sysroot/usr-include /sysroot/usr/include' >&2
+fi
+exec /opt/homebrew/opt/llvm/bin/clang --sysroot="$sysroot" "$@"

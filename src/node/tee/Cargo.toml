@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "tee"
+description = "The node's side of the trusted execution environment: keeps OP-TEE's files, the fTPM's state among them, on the tee partition."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "tee"
+test = false
+bench = false
+
+# The device side builds only for the machine; the files and the protocol
+# (the library) build anywhere, so their tests run on the host.
+[target.'cfg(target_os = "linux")'.dependencies]
+syscall = { path = "../../machine/linux/syscall" }
+disk = { path = "../../machine/storage/disk" }

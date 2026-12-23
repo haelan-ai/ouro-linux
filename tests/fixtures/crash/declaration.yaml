@@ -1,0 +1,13 @@
+description: "test program for programs starting again: ends a program init runs, with SIGKILL, as a crash would, when a client asks with fixture.Crash.v1"
+path: /bin/crash
+user: 1112
+capability:
+  - KILL
+permission:
+  - r
+type:
+  - fixture.Crash.v1
+  - fixture.Crash.v1.state
+# The programs it connects to over a unix socket.
+reach:
+  - state

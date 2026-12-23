@@ -1,0 +1,22 @@
+description: serves the models config names, from the models partition, each checked
+path: /bin/plugins/inference
+user: 1009
+judge:
+  - inference
+type:
+  - inference.Model.v1.state
+  - inference.File.v1.state
+  - inference.Purge.v1.action
+  - inference.Purge.v1.result
+permission:
+  - r
+kernel:
+  - CONFIG_INET=y
+  - CONFIG_INOTIFY_USER=y
+  - CONFIG_UNIX=y
+# The programs it connects to over a unix socket.
+reach:
+  - state
+  - trust
+  - gpu
+  - holdings

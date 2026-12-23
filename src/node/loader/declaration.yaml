@@ -1,0 +1,12 @@
+description: "the one program that holds CAP_BPF: loads each plugin's declared eBPF probes and attaches them only where its declaration says"
+path: /bin/plugins/loader
+user: 1024
+capability:
+  - BPF
+  - PERFMON
+kernel:
+  - CONFIG_BPF_SYSCALL=y
+  - CONFIG_PERF_EVENTS=y
+  - CONFIG_BPF_EVENTS=y
+  - CONFIG_SYSFS=y
+  - CONFIG_UNIX=y

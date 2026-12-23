@@ -1,0 +1,38 @@
+description: "the node's trust in one program: its TPM, and the cryptography unprivileged programs need"
+path: /bin/plugins/trust
+user: 1014
+group:
+  - tpm
+capability:
+  - DAC_READ_SEARCH
+  - LINUX_IMMUTABLE
+judge:
+  - trust
+prerequisite:
+  - trust.Prerequisite.v1.condition
+type:
+  - trust.Anchors.v1.state
+  - trust.Recovery.v1.secret
+  - trust.Recovery.v1.state
+  - trust.Rotation.v1.action
+  - trust.Rotation.v1.result
+  - trust.Revocation.v1.configuration
+  - trust.Tpm.v1.state
+writable:
+  - /sys/firmware/efi/efivars
+start: early
+permission:
+  - r:history.Anchor
+  - r:storage.Volume
+kernel:
+  - CONFIG_TCG_TPM=y
+  - CONFIG_SECURITYFS=y
+  - CONFIG_EFI=y
+  - CONFIG_IMA=y
+  - CONFIG_IMA_DEFAULT_HASH_SHA256=y
+  - CONFIG_EFIVAR_FS=y
+  - CONFIG_INOTIFY_USER=y
+  - CONFIG_UNIX=y
+# The programs it connects to over a unix socket.
+reach:
+  - state

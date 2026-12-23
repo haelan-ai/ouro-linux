@@ -1,0 +1,43 @@
+description: opens the node's partitions through dm-crypt, the key sealed by the TPM, and mounts the extensions its image pins through dm-verity
+path: /bin/plugins/storage/volumes
+user: 1004
+group:
+  - disk
+capability:
+  - SYS_ADMIN
+  - CHOWN
+  - FOWNER
+  - DAC_OVERRIDE
+type:
+  - storage.Volume.v1.state
+  - storage.Extension.v1.state
+  - storage.Map.v1.action
+  - storage.Map.v1.result
+mounts: shared
+start: early
+permission:
+  - r:config.Saved
+  - r:install.Install
+  - r:storage.Disk
+  - r:storage.Partition
+wait:
+  # It decides a partition is missing only once every block device is read (src/main.rs:240).
+  - storage/scanned
+kernel:
+  - CONFIG_BLK_DEV_DM=y
+  - CONFIG_DM_CRYPT=y
+  - CONFIG_DM_VERITY=y
+  - CONFIG_EROFS_FS=y
+  - CONFIG_CRYPTO_USER_API_HASH=y
+  - CONFIG_CRYPTO_USER_API_SKCIPHER=y
+  - CONFIG_CRYPTO_SHA256=y
+  - CONFIG_CRYPTO_HMAC=y
+  - CONFIG_CRYPTO_XTS=y
+  - CONFIG_CRYPTO_AES_ARM64_CE_BLK=y
+  - CONFIG_EFI_PARTITION=y
+  - CONFIG_SYSFS=y
+  - CONFIG_UNIX=y
+# The programs it connects to over a unix socket.
+reach:
+  - state
+  - trust

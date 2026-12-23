@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "stub"
+description = "The UEFI stub: the program the firmware starts, which carries the kernel and the board's device tree in one signed image, hands the firmware the tree, and starts the kernel."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "stub"
+test = false
+bench = false

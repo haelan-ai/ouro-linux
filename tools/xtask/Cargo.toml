@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "xtask"
+description = "Development tasks: build the kernel, init and initramfs, and boot them in QEMU."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# The test bench: machines booted and watched.
+lab = { path = "../../tests/lab" }
+plugin = { path = "../../src/machine/security/plugin" }
+# The platform's wants, which the image's declarations are checked against.
+platform = { path = "../../src/machine" }
+# The store crate builds on the host too; xtask takes facts the console
+# check relies on, such as the socket path, from it.
+store = { path = "../../src/state/store" }
+envelope = { path = "../../src/state/envelope" }
+config = { path = "../../src/state/config" }
+# The node's PKI format, to read the admin's credentials off the test disk.
+pki = { path = "../../src/machine/security/pki" }
+release = { path = "../../src/machine/security/release" }
+# The ceremony and stamping, as an organization runs them.
+host = { path = "../../src/host/client" }
+# The disks it makes and writes, laid out as installing does.
+layout = { path = "../../src/machine/storage/layout" }
+# Checks what the machine attests.
+attest = { path = "../../src/machine/security/attest" }
+# Fuzzed config text, sent over apid.
+harness = { path = "../../src/state/harness" }
+# Writes the test model as GGUF.
+gguf = { path = "../../src/inference/lib/gguf" }
+# Lays the test model out on the models partition.
+models = { path = "../../src/inference/lib/models" }
+# Runs the test model on the host, to check what the node generates.
+tokenizer = { path = "../../src/inference/lib/tokenizer" }
+transformer = { path = "../../src/inference/lib/transformer" }
+
+[dev-dependencies]
+store = { path = "../../src/state/store", features = ["fixtures"] }
+# The host tests read the same declarations the controllers claim.
+controllers = { path = "../../src/systems", features = ["network", "checks", "time"] }

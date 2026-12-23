@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "node"
+description = "Base-image plugin: the node as a whole. Publishes init's programs and whether they run, takes reboot and shutdown intents, and rolls every condition up into node/ready."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "node"
+bench = false
+
+[dependencies]
+platform = { path = "../../machine", features = ["plugin", "syscall"] }
+config = { path = "../../state/config" }
+controller = { path = "../../state/controller" }
+store = { path = "../../state/store" }

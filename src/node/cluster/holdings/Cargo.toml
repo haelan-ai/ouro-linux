@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "holdings"
+description = "Base-image plugin: fetches the files the node's programs want from the cluster's members that hold them, every chunk checked, rather than from their source."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "holdings"
+test = false
+bench = false
+
+[dependencies]
+chunks = { path = "../chunks" }
+cluster = { package = "members", path = "../members" }
+config = { path = "../../../state/config" }
+pki = { path = "../../../machine/security/pki" }
+plugin = { path = "../../../machine/security/plugin" }
+release = { path = "../../../machine/security/release" }
+store = { path = "../../../state/store" }
+
+[dev-dependencies]
+protocol = { path = "../../../contract" }

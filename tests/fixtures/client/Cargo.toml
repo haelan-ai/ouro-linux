@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "client"
+description = "Test program for the store: creates, updates and watches a record over stored's socket."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "client"
+test = false
+bench = false
+
+[dependencies]
+store = { path = "../../../src/state/store" }
+pki = { path = "../../../src/machine/security/pki" }
+config = { path = "../../../src/state/config" }
+syscall = { path = "../../../src/machine/linux/syscall" }

@@ -1,0 +1,19 @@
+description: publishes each disk and partition the machine has, by the names Linux users know them
+path: /bin/plugins/storage/devices
+user: 1003
+group:
+  - disk
+prerequisite:
+  - storage.Prerequisite.v1.condition
+type:
+  - storage.Disk.v1.state
+  - storage.Partition.v1.state
+start: early
+kernel:
+  - CONFIG_NET=y
+  - CONFIG_SYSFS=y
+  - CONFIG_EFI_PARTITION=y
+  - CONFIG_UNIX=y
+# The programs it connects to over a unix socket.
+reach:
+  - state

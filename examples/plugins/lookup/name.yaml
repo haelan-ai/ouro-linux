@@ -1,0 +1,6 @@
+api:
+  namespace: lookup
+  kind: Name
+  version: v1
+spec:
+  name: example.com

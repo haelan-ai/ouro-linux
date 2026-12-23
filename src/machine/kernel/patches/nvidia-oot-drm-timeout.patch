@@ -1,0 +1,15 @@
+drm/tegra: take drm_timeout_abs_to_jiffies() from drm_timeout.h
+
+Linux 7.3.6 moved it out of drm_utils.h.
+
+--- a/drivers/gpu/drm/tegra/uapi.c
++++ b/drivers/gpu/drm/tegra/uapi.c
+@@ -8,7 +8,7 @@
+ 
+ #include <drm/drm_drv.h>
+ #include <drm/drm_file.h>
+-#include <drm/drm_utils.h>
++#include <drm/drm_timeout.h>
+ 
+ #include "drm.h"
+ #include "uapi.h"

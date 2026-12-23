@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[alias]
+xtask = "run --quiet --package xtask --"
+
+# The machine's programs use Rust's std on musl, the C library that ships
+# with the Rust toolchain for this target. They link with the linker that
+# ships with Rust, against the toolchain's own copy of musl and its startup
+# files, into static executables: no C toolchain is needed on the host, and
+# nothing but the program goes on the machine.
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"
+rustflags = [
+    "-C", "linker-flavor=ld.lld",
+    "-C", "link-self-contained=yes",
+    "-C", "target-feature=+crt-static",
+]
+
+# ring and aws-lc, the crypto under rustls, have C and assembly: they
+# build with the official LLVM from Homebrew (`brew install llvm`), against
+# musl's headers, which `cc-musl` unpacks once from Alpine's musl-dev, the
+# same release Rust's toolchain links. Apple's clang can't target Linux.
+[env]
+# Branding, the one place the product's names are given; the source calls
+# each thing what it is.
+# The CLI's name, shared by the host library and the terminal: what it's called, its home (~/.ouro), its
+# variables (OURO_HOME) and its plugins' commands (ouro-<command>), and what
+# the node's own messages tell a person to type. It also names the prefix
+# for the OS's kernel arguments (ouro.node.console, ouro.node.watchdog).
+CLI = "ouro"
+# The distribution's name, as the consoles show it, in their corner.
+DISTRIBUTION = "Ouro Linux"
+CC_aarch64_unknown_linux_musl = { value = ".cargo/cc-musl", relative = true }
+AR_aarch64_unknown_linux_musl = "/opt/homebrew/opt/llvm/bin/llvm-ar"

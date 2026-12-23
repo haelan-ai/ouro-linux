@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "layout"
+description = "A node's disk as installing writes it, a file or a device: its GPT and partitions, the boot partition's FAT, the identity, the first config and the extensions; and boards' files, which lay it out."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+# The identity as the pki partition keeps it.
+pki = { path = "../../security/pki" }
+# The first config as config's saved slots keep it.
+config = { path = "../../../state/config" }
+# Where a slot keeps the release its image is of, with its stamp.
+release = { path = "../../security/release" }

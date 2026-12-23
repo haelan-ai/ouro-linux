@@ -1,0 +1,13 @@
+# Use one successful boot.Staged.v1.state/default report. Replace all
+# three examples below. The request requires x:boot.Upgrade.
+api:
+  namespace: boot
+  kind: Upgrade
+  version: v1
+  facet: action
+spec:
+  # Copy the report's image field here.
+  release: sha256:1111111111111111111111111111111111111111111111111111111111111111
+  # Copy the measurement and transfer fields from that same report.
+  measurement: sha256:2222222222222222222222222222222222222222222222222222222222222222
+  transfer: 0123456789abcdef0123456789abcdef

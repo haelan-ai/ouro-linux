@@ -1,0 +1,11 @@
+# QEMU's virt machine with EDK2, as xtask runs it: the hardware through the
+# firmware's ACPI tables, and the PL011 UART as the console.
+cmdline: console=ttyAMA0
+partition:
+  boot: 256MiB
+  extensions-a: 64MiB
+  extensions-b: 64MiB
+  # The config and its history, which takes the rest.
+  state: 256MiB
+# The same machine, a second image: integration-test upgrades clustered
+# nodes of the boot image to this one, whose image differs only here.

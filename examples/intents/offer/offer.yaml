@@ -1,0 +1,9 @@
+# Ask what a DHCP server on eth0 would offer the node, taking no lease:
+# nothing on the node changes. Applying it needs the probe permission.
+api:
+  namespace: network
+  kind: Offer
+  version: v1
+  facet: check
+spec:
+  link: eth0

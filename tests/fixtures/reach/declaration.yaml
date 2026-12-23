@@ -1,0 +1,5 @@
+description: "test program for the reach fence: serves a socket in its own folder and an abstract one, and says each signal that reaches it"
+path: /bin/reach
+user: 1112
+memory: 64MiB
+cpu: 0.5

@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "console"
+description = "The node's console: a full-screen view with tabs for the node, its programs' logs and the kernel's messages."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# It runs only on the machine; what it reads is tested with the store and
+# the journal.
+[[bin]]
+name = "console"
+test = false
+bench = false
+
+[dependencies]
+screen = { path = "../../machine/terminal/screen" }
+# The console itself, which ouro's shares.
+view = { path = "../../machine/terminal/view" }
+wizard = { path = "../../machine/terminal/wizard" }
+journal = { path = "../../state/journal" }
+store = { path = "../../state/store" }
+syscall = { path = "../../machine/linux/syscall" }

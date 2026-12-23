@@ -1,0 +1,23 @@
+description: keeps the node's config across reboots, records its history, and keeps expressions expanded
+path: /bin/plugins/config
+user: 1002
+type:
+  - config.Saved.v1.state
+  - foundation.Definition.v1.definition
+  - history.Change.v1.state
+  - history.Tree.v1.state
+  - history.Blob.v1.state
+  - history.Object.v1.state
+  - history.Anchor.v1.state
+permission:
+  - w
+  - r
+wait:
+  # It loads the saved config only once the disks are open (src/bin/config/main.rs:268).
+  - storage/opened
+kernel:
+  - CONFIG_UNIX=y
+# The programs it connects to over a unix socket.
+reach:
+  - state
+  - trust

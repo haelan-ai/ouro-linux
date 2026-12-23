@@ -1,0 +1,36 @@
+soc/tegra: fuse: give the chip's ID as tegra_fuse's tegra_chip_id
+
+NVIDIA's kernels have their fuse module give the chip's ID as a
+parameter, /sys/module/tegra_fuse/parameters/tegra_chip_id, which NVIDIA's
+userspace, CUDA's libraries among them, reads to know the chip. Give it
+the same way, from tegra_get_chip_id().
+
+--- a/drivers/soc/tegra/fuse/fuse-tegra.c
++++ b/drivers/soc/tegra/fuse/fuse-tegra.c
+@@ -573,6 +573,26 @@
+ 	return err;
+ }
+ early_initcall(tegra_init_fuse);
++
++/*
++ * The chip's ID, which NVIDIA's own kernels give as a parameter of their
++ * fuse module and NVIDIA's userspace reads to know the chip: CUDA's
++ * libraries read /sys/module/tegra_fuse/parameters/tegra_chip_id.
++ */
++#include <linux/moduleparam.h>
++
++static int tegra_chip_id_get(char *buffer, const struct kernel_param *kp)
++{
++	return sysfs_emit(buffer, "%u\n", tegra_get_chip_id());
++}
++
++static const struct kernel_param_ops tegra_chip_id_ops = {
++	.get = tegra_chip_id_get,
++};
++
++#undef MODULE_PARAM_PREFIX
++#define MODULE_PARAM_PREFIX "tegra_fuse."
++module_param_cb(tegra_chip_id, &tegra_chip_id_ops, NULL, 0444);
+ 
+ #ifdef CONFIG_ARM64
+ static int __init tegra_init_soc(void)

@@ -1,0 +1,57 @@
+description: keeps the node's A/B slots on the EFI partition and their UEFI boot entries, and stages, tries and commits upgrades
+path: /bin/plugins/boot
+user: 1005
+group:
+  - disk
+capability:
+  - SYS_ADMIN
+  - KILL
+  - DAC_READ_SEARCH
+prerequisite:
+  - boot.Prerequisite.v1.condition
+type:
+  - boot.Slot.v1.state
+  - boot.Staged.v1.state
+  - boot.Release.v1.state
+  - boot.Try.v1.state
+  - boot.Removed.v1.state
+  - boot.Upgrade.v1.action
+  - boot.Upgrade.v1.result
+  - boot.File.v1.state
+  - boot.SecureBoot.v1.action
+  - boot.SecureBoot.v1.state
+  - boot.SecureBoot.v1.result
+writable:
+  - /run/node/stage/boot
+mounts: own
+permission:
+  - r:storage
+  - r:node
+  - r:cluster.Self
+  - r:boot.File
+  - r:history.Change
+  - r:history.Anchor
+wait:
+  # It finishes a staged update only once the disks are open (src/secureboot.rs:207),
+  - storage/opened
+  # and commits a slot on trial only while the node's programs run (src/main.rs:309).
+  - node/running
+kernel:
+  - CONFIG_FILE_LOCKING=y
+  - CONFIG_VFAT_FS=y
+  - CONFIG_FAT_FS=y
+  - CONFIG_NLS_CODEPAGE_437=y
+  - CONFIG_NLS_ISO8859_1=y
+  - CONFIG_EFIVAR_FS=y
+  - CONFIG_SECURITYFS=y
+  - CONFIG_TCG_TPM=y
+  - CONFIG_EFI=y
+  - CONFIG_INOTIFY_USER=y
+  - CONFIG_PROC_FS=y
+  - CONFIG_UNIX=y
+# The programs it connects to over a unix socket.
+reach:
+  - state
+  - trust
+  - holdings
+  - carrier

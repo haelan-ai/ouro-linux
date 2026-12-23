@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "wizard"
+description = "The guided fix: a step for each config document that would put an edit or a broken rule right, then a review, drawn to lines from keys."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+config = { path = "../../../state/config" }
+screen = { path = "../screen" }
+store = { path = "../../../state/store" }
