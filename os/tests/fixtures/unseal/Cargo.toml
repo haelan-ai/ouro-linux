@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "unseal"
+description = "Test program: tries to unseal the disk keys once init has locked them, which the TPM must refuse."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "unseal"
+test = false
+bench = false
+
+[dependencies]
+store = { path = "../../../src/state/store" }
+luks = { path = "../../../src/systems/storage/luks" }
+tpm = { path = "../../../src/machine/security/tpm" }

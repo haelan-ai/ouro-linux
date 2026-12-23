@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "pki"
+description = "The node's PKI as it is kept: its CA, the API's server certificate, and the admin's client credentials, as PEM sections in one text."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+protocol = { path = "../../../contract" }
+# The node's identity and its image's anchors, as YAML.
+yaml = { path = "../../../state/yaml" }

@@ -1,0 +1,30 @@
+description: "publishes what the kernel holds: its processes, its modules, the options and parameters the node needs, why the boot before died, and the faults its drivers declare"
+path: /bin/plugins/kernel
+user: 1008
+capability:
+  - NET_ADMIN
+type:
+  - kernel.Process.v1.state
+  - kernel.Module.v1.state
+  - kernel.Option.v1.state
+  - kernel.Parameter.v1.state
+  - kernel.Crash.v1.telemetry
+  - kernel.Fault.v1.telemetry
+permission:
+  - r:node.Log
+  - r:node.Program
+  - r:history.Anchor
+  - r:history.Object
+sandbox:
+  - /sys/fs/pstore
+kernel:
+  - CONFIG_NET=y
+  - CONFIG_CONNECTOR=y
+  - CONFIG_PROC_EVENTS=y
+  - CONFIG_MODULES=y
+  - CONFIG_PROC_FS=y
+  - CONFIG_PSTORE=y
+  - CONFIG_UNIX=y
+# The programs it connects to over a unix socket.
+reach:
+  - state

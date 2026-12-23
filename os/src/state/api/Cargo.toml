@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "api"
+description = "The API server: the store's gRPC services on a TCP port over mutual TLS, passing only what the API allows."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# It runs only on the machine; the relay's protocol is tested with the store.
+[[bin]]
+name = "api"
+test = false
+bench = false
+
+[dependencies]
+platform = { path = "../../machine" }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+store = { path = "../store" }
+config = { path = "../config" }
+tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "net", "macros"] }
+tonic = { version = "0.14", default-features = false, features = ["transport", "codegen", "router", "server", "channel", "tls-aws-lc"] }
+tokio-stream = { version = "0.1", default-features = false, features = ["net"] }
+pki = { path = "../../machine/security/pki" }
+# The temporary key and certificate of install mode, and its code: the
+# AWS-LC rustls already links.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
+release = { path = "../../machine/security/release" }
+# What another node may do here, from its observed state as a member.
+cluster = { package = "members", path = "../../node/cluster/members" }

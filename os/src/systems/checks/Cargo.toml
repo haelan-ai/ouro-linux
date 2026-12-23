@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "checks"
+description = "Live checks: intents a plugin answers once, now, changing nothing, each described by its own schema and answered in its own state record."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+config = { path = "../../state/config" }
+store = { path = "../../state/store" }

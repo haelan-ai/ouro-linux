@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "verity"
+description = "dm-verity hash trees, as `veritysetup format` writes them for an extension: the tree and its root hash."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dev-dependencies]
+# SHA-256 in plain Rust, for the tests; callers bring their own.
+protocol = { path = "../../../contract" }

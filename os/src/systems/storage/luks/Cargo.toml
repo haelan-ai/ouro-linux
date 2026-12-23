@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "luks"
+description = "LUKS2 headers, written and opened, with the kernel doing the crypto: what dm-crypt needs to encrypt a partition in the standard format."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+platform = { path = "../../../machine", features = ["syscall"] }

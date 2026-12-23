@@ -1,0 +1,13 @@
+# Qwen3 4B, quantized to Q4_K_M as GGUF by Qwen themselves:
+# https://huggingface.co/Qwen/Qwen3-4B-GGUF at commit
+# bc640142c66e1fdd12af0bd68f40445458f3869b, 2497280256 bytes.
+# License: Apache 2.0, https://huggingface.co/Qwen/Qwen3-4B/blob/main/LICENSE
+api:
+  namespace: inference
+  kind: Model
+  version: v1
+  facet: configuration
+spec:
+  name: qwen3-4b
+  sha256: 7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5
+  url: https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/bc640142c66e1fdd12af0bd68f40445458f3869b/Qwen3-4B-Q4_K_M.gguf

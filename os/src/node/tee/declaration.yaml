@@ -1,0 +1,13 @@
+description: "the node's side of the trusted execution environment: keeps OP-TEE's files, the fTPM's state among them, on the tee partition"
+path: /bin/plugins/tee
+user: 1016
+start: early
+# Only on a board whose OP-TEE keeps its files through Linux.
+board:
+  tee: ree
+kernel:
+  - CONFIG_TEE=y
+  - CONFIG_OPTEE=y
+  - CONFIG_EFI_PARTITION=y
+  - CONFIG_INOTIFY_USER=y
+  - CONFIG_SYSFS=y

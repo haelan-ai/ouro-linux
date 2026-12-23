@@ -1,0 +1,14 @@
+# Qwen3 8B, quantized to Q4_K_M as GGUF by Qwen themselves:
+# https://huggingface.co/Qwen/Qwen3-8B-GGUF at commit
+# 7c41481f57cb95916b40956ab2f0b139b296d974 (its metadata names it
+# "Qwen3 8B AWQ-compatible Instruct"), 5027783488 bytes.
+# License: Apache 2.0, https://huggingface.co/Qwen/Qwen3-8B/blob/main/LICENSE
+api:
+  namespace: inference
+  kind: Model
+  version: v1
+  facet: configuration
+spec:
+  name: qwen3-8b
+  sha256: d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785
+  url: https://huggingface.co/Qwen/Qwen3-8B-GGUF/resolve/7c41481f57cb95916b40956ab2f0b139b296d974/Qwen3-8B-Q4_K_M.gguf

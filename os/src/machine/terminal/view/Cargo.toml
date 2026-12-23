@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "view"
+description = "Browsing the store: its records as tables to move through, a level at a time, for the node's console and ouro's."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+config = { path = "../../../state/config" }
+journal = { path = "../../../state/journal" }
+screen = { path = "../screen" }
+store = { path = "../../../state/store" }
+wizard = { path = "../wizard" }

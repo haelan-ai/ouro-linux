@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "kernel"
+description = "Base-image plugin: publishes each process on the node, kernel threads aside, as a kernel.Process.v1.state record."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "kernel"
+test = false
+bench = false
+
+[dependencies]
+platform = { path = "../../machine", features = ["drivers", "journal", "plugin", "syscall"] }
+config = { path = "../../state/config" }
+controller = { path = "../../state/controller" }
+protocol = { path = "../../contract" }
+pstore = { path = "pstore" }
+store = { path = "../../state/store" }

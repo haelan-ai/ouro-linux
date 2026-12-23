@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "crash"
+description = "Test program for programs starting again: ends a program init runs, with SIGKILL, as a crash would, when a client asks with fixture.Crash.v1."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "crash"
+test = false
+bench = false
+
+[dependencies]
+config = { path = "../../../src/state/config" }
+store = { path = "../../../src/state/store" }
+syscall = { path = "../../../src/machine/linux/syscall" }

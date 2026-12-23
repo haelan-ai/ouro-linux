@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: MPL-2.0
+
+// OP-TEE, the trusted OS NVIDIA's firmware starts beside Linux, reached by
+// SMC calls. Neither mainline's tree nor NVIDIA's describes it (NVIDIA's
+// UEFI adds it to the tree it passes, which ours replaces), and without it
+// OP-TEE's driver, and so the fTPM, never starts.
+/ {
+	firmware {
+		optee {
+			compatible = "linaro,optee-tz";
+			method = "smc";
+		};
+	};
+};

@@ -1,0 +1,14 @@
+description: "the node's console: a full-screen view with tabs for the node, its programs' logs and the kernel's messages"
+path: /bin/plugins/console
+user: 1010
+permission:
+  - r
+  - w
+start: early
+kernel:
+  - CONFIG_TTY=y
+  - CONFIG_UNIX=y
+# The programs it connects to over a unix socket.
+reach:
+  - state
+  - inference

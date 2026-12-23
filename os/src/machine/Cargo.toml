@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "platform"
+description = "What the node's software can't step around (security's word: the trusted computing base), the boot chain, the kernel, the TPM, signatures and confinement, satisfying the protocol's contract and stating what it wants of its controllers: networking, storage and time."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+path = "gateway.rs"
+doctest = false
+
+[dependencies]
+chunks = { path = "../node/cluster/chunks", optional = true }
+attest = { path = "security/attest", optional = true }
+pki = { path = "security/pki", optional = true }
+plugin = { path = "security/plugin", optional = true }
+release = { path = "security/release", optional = true }
+tpm = { path = "security/tpm", optional = true }
+journal = { path = "../state/journal", optional = true }
+drivers = { path = "linux/drivers", optional = true }
+disk = { path = "storage/disk", optional = true }
+screen = { path = "terminal/screen", optional = true }
+protocol = { path = "../contract" }
+# The form records take, to read the ones it names.
+yaml = { path = "../state/yaml" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+syscall = { path = "linux/syscall", optional = true }
+
+# The doors, one a feature: what a crate above names is what it builds.
+[features]
+attest = ["dep:attest"]
+chunks = ["dep:chunks"]
+disk = ["dep:disk"]
+drivers = ["dep:drivers"]
+journal = ["dep:journal"]
+pki = ["dep:pki"]
+plugin = ["dep:plugin"]
+release = ["dep:release"]
+screen = ["dep:screen"]
+syscall = ["dep:syscall"]
+tpm = ["dep:tpm"]

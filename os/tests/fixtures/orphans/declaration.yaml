@@ -1,0 +1,8 @@
+description: "test program for init: starts children and exits first, so PID 1 inherits them"
+path: /bin/orphans
+user: 1101
+type:
+  - fixture.Start.v1.state
+# The programs it connects to over a unix socket.
+reach:
+  - state

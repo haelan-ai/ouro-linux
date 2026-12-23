@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "journal"
+description = "Programs' logs as the node keeps them: one record per line a program wrote, in a bounded file per program under /run/node/log."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false

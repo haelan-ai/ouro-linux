@@ -1,0 +1,10 @@
+# A drill whose change its shows doesn't follow: it never takes, so the run
+# stops its wait, and the config goes back.
+name: a slip the test's programs don't show
+ask: Nothing should look wrong.
+domain: clear
+change:
+  kind: network.Resolver.v1.configuration
+  field: nameservers
+  how: near
+shows: node/running

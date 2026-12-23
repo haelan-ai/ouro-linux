@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "drivers"
+description = "A driver set's devices and faults, as the data it ships beside its modules: the nodes init makes, the ones it gives a group, the one to wait for, and what its fault lines in the kernel's log look like."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# The file, as the image holds it: YAML.
+yaml = { path = "../../../state/yaml" }

@@ -1,0 +1,33 @@
+soc/tegra: fuse: read the platform from HIDREV on Tegra234 and earlier
+
+The SMCCC SoC ID revision their TF-A reports holds the major revision
+where the platform should be (0x401 on Orin), so since 7.2 the kernel
+takes Orin for a simulator and tegra_is_silicon() is false; NVIDIA's GPU
+driver then leaves the GPU's clocks off. Read their platform from HIDREV,
+as before.
+
+--- a/drivers/soc/tegra/fuse/tegra-apbmisc.c
++++ b/drivers/soc/tegra/fuse/tegra-apbmisc.c
+@@ -86,8 +86,20 @@
+ #if IS_ENABLED(CONFIG_HAVE_ARM_SMCCC_DISCOVERY)
+ 	s32 revision = arm_smccc_get_soc_id_revision();
+ 
+-	if (revision >= 0)
+-		return TEGRA_SMCCC_PLATFORM(revision);
++	/*
++	 * Tegra234's and earlier SoCs' firmware puts the major revision
++	 * where the platform would be in the SoC ID revision, so their
++	 * platform comes from HIDREV.
++	 */
++	switch (tegra_get_chip_id()) {
++	case TEGRA186:
++	case TEGRA194:
++	case TEGRA234:
++		break;
++	default:
++		if (revision >= 0)
++			return TEGRA_SMCCC_PLATFORM(revision);
++	}
+ #endif
+ 	return (tegra_read_chipid() >> 20) & 0xf;
+ }

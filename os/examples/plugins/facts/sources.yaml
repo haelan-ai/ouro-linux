@@ -1,0 +1,19 @@
+# Where the facts plugin reads facts about machines. An apply replaces
+# the namespace's config, so list every source here.
+api:
+  namespace: facts
+  kind: Source
+  version: v1
+spec:
+  name: inventory
+  from: file:///extensions/facts/share/devices.yaml
+---
+# An export from NetBox, or any inventory, served over plain HTTP on a
+# trusted network. The address is an example; use your own.
+api:
+  namespace: facts
+  kind: Source
+  version: v1
+spec:
+  name: netbox
+  from: http://netbox-export.example.test:8080/devices.yaml

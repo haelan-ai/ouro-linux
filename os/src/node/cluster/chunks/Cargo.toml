@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "chunks"
+description = "What cluster members hold and how they share it: a file's chunk list under its digest, which chunks a member holds, the herd order, and a plan that spreads one fetch over several members."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dev-dependencies]
+protocol = { path = "../../../contract" }

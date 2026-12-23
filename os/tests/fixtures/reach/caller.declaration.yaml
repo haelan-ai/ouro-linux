@@ -1,0 +1,10 @@
+description: "test program for the reach fence: the same user as reach, with reach out of its reach, whose connects, bind and signal to it the fence must refuse"
+path: /bin/reach
+args:
+  - caller
+user: 1112
+memory: 64MiB
+cpu: 0.5
+# A program this image doesn't carry: init gives it no rule and says so.
+reach:
+  - nowhere

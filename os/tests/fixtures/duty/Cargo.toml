@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "duty"
+description = "Test program the fixture extension carries: owns the duty namespace, whose kind marks a field grants, and acts for a signed Duty document with exactly what that document names."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "duty"
+bench = false
+
+[dependencies]
+config = { path = "../../../src/state/config" }
+store = { path = "../../../src/state/store" }

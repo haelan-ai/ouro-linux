@@ -1,0 +1,8 @@
+description: "test program: uses break-glass recovery the way the console does, with a wrong phrase, the right one, and the used one"
+path: /bin/recovery
+user: 1010
+permission:
+  - r
+# The programs it connects to over a unix socket.
+reach:
+  - state

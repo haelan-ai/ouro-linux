@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "boot"
+description = "Base-image plugin: keeps the node's A/B slots on the EFI partition and their UEFI boot entries, and publishes boot.Slot.v1.state."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "boot"
+test = true
+bench = false
+
+[dependencies]
+platform = { path = "../../machine" }
+chunks = { path = "../../node/cluster/chunks" }
+disk = { path = "../../machine/storage/disk" }
+config = { path = "../../state/config" }
+controller = { path = "../../state/controller" }
+store = { path = "../../state/store" }
+release = { path = "../../machine/security/release" }
+# UEFI's boot variables, through trust: its slots' entries.
+efi = { path = "../../machine/security/efi" }
+# The plugins the image declares, which a slot must run to be committed.
+plugin = { path = "../../machine/security/plugin" }
+syscall = { path = "../../machine/linux/syscall" }

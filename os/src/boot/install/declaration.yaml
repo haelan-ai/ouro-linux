@@ -1,0 +1,20 @@
+description: writes a node in install mode's disk from the install the API took, each part checked first, then reboots into it
+path: /bin/plugins/install
+user: 1020
+group:
+  - disk
+type:
+  - install.Install.v1.state
+writable:
+  - /run/node/stage/install
+permission:
+  - x:node.Reboot
+  - r
+kernel:
+  - CONFIG_INOTIFY_USER=y
+  - CONFIG_SYSFS=y
+  - CONFIG_UNIX=y
+# The programs it connects to over a unix socket.
+reach:
+  - state
+  - trust

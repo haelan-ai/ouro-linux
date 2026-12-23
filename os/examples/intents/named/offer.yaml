@@ -1,0 +1,9 @@
+# Ask what a DHCP server on eth0 would offer, changing nothing on the
+# node. Needs the probe permission, since it puts packets on the wire.
+api:
+  namespace: network
+  kind: Offer
+  version: v1
+  facet: check
+spec:
+  link: eth0

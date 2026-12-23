@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "attest"
+description = "Verifies what a node attests: its TPM's signed quote, and the firmware's and IMA's logs replayed to the quoted PCRs."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+pki = { path = "../pki" }
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
+tpm = { path = "../tpm" }
+release = { path = "../release" }
+# The store's API messages, which evidence travels in.
+store = { path = "../../../state/store" }
+
+[dev-dependencies]
+# Where the TPM keeps the history, which the tests extend.
+platform = { path = "../.." }

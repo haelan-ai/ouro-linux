@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MPL-2.0
+
+# Branding, the one place the product's names are given; the source calls
+# each thing what it is. Cargo passes them to every project in the
+# repository.
+[env]
+# The CLI's name, shared by the host library and the terminal: what it's called, its home (~/.ouro), its
+# variables (OURO_HOME) and its plugins' commands (ouro-<command>), and what
+# the node's own messages tell a person to type. It also names the prefix
+# for the OS's kernel arguments (ouro.node.console, ouro.node.watchdog).
+CLI = "ouro"
+# The distribution's name, as the consoles show it, in their corner.
+DISTRIBUTION = "Ouro Linux"

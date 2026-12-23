@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "mirror"
+description = "Test program for the controller runtime: a controller that writes an upper-cased output for each input."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "mirror"
+bench = false
+
+[dependencies]
+config = { path = "../../../src/state/config" }
+controller = { path = "../../../src/state/controller" }
+store = { path = "../../../src/state/store" }

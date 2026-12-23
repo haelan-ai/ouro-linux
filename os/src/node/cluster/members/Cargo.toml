@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "members"
+description = "Base-image plugin: the members of the node's cluster, each attested and appraised by every other."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "cluster"
+
+[[bin]]
+name = "members"
+test = false
+bench = false
+
+[dependencies]
+platform = { path = "../../../machine" }
+attest = { path = "../../../machine/security/attest" }
+config = { path = "../../../state/config" }
+# Envelopes' headers and wave order, for the courier and the results.
+envelope = { path = "../../../state/envelope" }
+# A result's vouch, as the TPM signed it.
+tpm = { path = "../../../machine/security/tpm" }
+controller = { path = "../../../state/controller" }
+pki = { path = "../../../machine/security/pki" }
+store = { path = "../../../state/store" }

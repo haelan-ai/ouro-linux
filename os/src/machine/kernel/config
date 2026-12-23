@@ -1,0 +1,1020 @@
+# Kernel config fragment, applied on top of allnoconfig.
+# `cargo xtask kernel` fails if any CONFIG_*=y line here is missing from the
+# resolved config, which catches options whose dependencies are not met,
+# and if the build turns off an option whose default is on without this
+# file naming it (see "Defaults left off", at the end).
+
+# Run init from an initramfs.
+CONFIG_BLK_DEV_INITRD=y
+CONFIG_BINFMT_ELF=y
+
+# Filesystems init mounts: /proc, /sys, and /dev with device nodes created
+# by the kernel.
+CONFIG_PROC_FS=y
+CONFIG_SYSFS=y
+CONFIG_DEVTMPFS=y
+
+# Console on QEMU virt's PL011 UART (ttyAMA0).
+CONFIG_TTY=y
+CONFIG_PRINTK=y
+CONFIG_PRINTK_TIME=y
+CONFIG_SERIAL_AMBA_PL011=y
+CONFIG_SERIAL_AMBA_PL011_CONSOLE=y
+
+# Power off through PSCI firmware calls.
+CONFIG_ARM_PSCI_FW=y
+
+# The CPUs. allnoconfig turns off every option whose default is on, these
+# among them, so each is named here.
+#
+# Every erratum workaround that applies to arm64 CPUs and their interrupt
+# and IOMMU parts: each checks the CPU's (or part's) ID as the kernel
+# starts and does nothing where it doesn't match, so the ones for other
+# vendors' cores cost nothing. Ours need some: the Spark's Cortex-X925 and
+# A725 have 3194386 (writing SSBS, the speculative store bypass control,
+# isn't self-synchronizing, so the mitigation can lag) and 4118414 (a
+# memory access can still land after the TLB invalidate for its page
+# completed), and the A725 has 3821522 (its AMU constant counter can
+# miscount); the Jetson's Cortex-A78AE has 4118414. The few that don't
+# resolve (for 32-bit tasks, KVM, CoreSight trace or other SoCs) are not
+# listed.
+CONFIG_ARM64_ERRATUM_819472=y
+CONFIG_ARM64_ERRATUM_824069=y
+CONFIG_ARM64_ERRATUM_826319=y
+CONFIG_ARM64_ERRATUM_827319=y
+CONFIG_ARM64_ERRATUM_832075=y
+CONFIG_ARM64_ERRATUM_843419=y
+CONFIG_ARM64_ERRATUM_858921=y
+CONFIG_ARM64_ERRATUM_1024718=y
+CONFIG_ARM64_ERRATUM_1165522=y
+CONFIG_ARM64_ERRATUM_1286807=y
+CONFIG_ARM64_ERRATUM_1319367=y
+CONFIG_ARM64_ERRATUM_1463225=y
+CONFIG_ARM64_ERRATUM_1508412=y
+CONFIG_ARM64_ERRATUM_1530923=y
+CONFIG_ARM64_ERRATUM_1542419=y
+CONFIG_ARM64_ERRATUM_2051678=y
+CONFIG_ARM64_ERRATUM_2054223=y
+CONFIG_ARM64_ERRATUM_2067961=y
+CONFIG_ARM64_ERRATUM_2077057=y
+CONFIG_ARM64_ERRATUM_2441007=y
+CONFIG_ARM64_ERRATUM_2441009=y
+CONFIG_ARM64_ERRATUM_2457168=y
+CONFIG_ARM64_ERRATUM_2645198=y
+CONFIG_ARM64_ERRATUM_2658417=y
+CONFIG_ARM64_ERRATUM_2738461=y
+CONFIG_ARM64_ERRATUM_2966298=y
+CONFIG_ARM64_ERRATUM_3117295=y
+CONFIG_ARM64_ERRATUM_3194386=y
+CONFIG_ARM64_ERRATUM_3821522=y
+CONFIG_ARM64_ERRATUM_4118414=y
+CONFIG_ARM64_ERRATUM_4311569=y
+CONFIG_AMPERE_ERRATUM_AC03_CPU_38=y
+CONFIG_AMPERE_ERRATUM_AC04_CPU_23=y
+CONFIG_CAVIUM_ERRATUM_22375=y
+CONFIG_CAVIUM_ERRATUM_23154=y
+CONFIG_CAVIUM_ERRATUM_27456=y
+CONFIG_CAVIUM_ERRATUM_30115=y
+CONFIG_CAVIUM_TX2_ERRATUM_219=y
+CONFIG_FSL_ERRATUM_A008585=y
+CONFIG_FUJITSU_ERRATUM_010001=y
+CONFIG_HISILICON_ERRATUM_161010101=y
+CONFIG_HISILICON_ERRATUM_161600802=y
+CONFIG_HISILICON_ERRATUM_162100125=y
+CONFIG_HISILICON_ERRATUM_162100801=y
+CONFIG_NVIDIA_CARMEL_CNP_ERRATUM=y
+CONFIG_NVIDIA_OLYMPUS_1027_ERRATUM=y
+CONFIG_QCOM_FALKOR_ERRATUM_1003=y
+CONFIG_QCOM_FALKOR_ERRATUM_1009=y
+CONFIG_QCOM_FALKOR_ERRATUM_E1041=y
+CONFIG_QCOM_QDF2400_ERRATUM_0065=y
+CONFIG_RENESAS_ERRATUM_GEN4GICITS1=y
+CONFIG_ROCKCHIP_ERRATUM_3568002=y
+CONFIG_ROCKCHIP_ERRATUM_3588001=y
+CONFIG_SOCIONEXT_SYNQUACER_PREITS=y
+CONFIG_ARM_SMMU_MMU_500_CPRE_ERRATA=y
+# CPU features, each used only on a CPU that reports it: SVE and SVE2 for
+# programs (the Spark's cores have them; without this they trap), the
+# activity monitors (AMU, the CPUs' own cycle counters: the Spark's CPPC
+# reads its feedback counters through them, see below), hardware-managed
+# dirty bits (fewer faults when memory is first written), common
+# not-private TLB entries, and range TLB invalidates (unmapping a large
+# region in one instruction).
+CONFIG_ARM64_SVE=y
+CONFIG_ARM64_AMU_EXTN=y
+CONFIG_ARM64_HW_AFDBM=y
+CONFIG_ARM64_CNP=y
+CONFIG_ARM64_TLB_RANGE=y
+
+# Time and idle. The tick stops on an idle CPU (NO_HZ_IDLE) instead of
+# waking every CPU 250 times a second, and timers are high resolution, so
+# sleeps, timerfds and poll timeouts end when asked rather than on the
+# next 4 ms tick. The timer's event stream wakes a CPU waiting in WFE
+# regularly, which spinning code in programs relies on to make progress.
+CONFIG_NO_HZ_IDLE=y
+CONFIG_HIGH_RES_TIMERS=y
+CONFIG_ARM_ARCH_TIMER_EVTSTREAM=y
+# Idle states, as the firmware describes them: ACPI's _LPI on the Spark,
+# PSCI's idle states in a device tree on the Jetson. TEO picks the state
+# from when the CPU's next timer fires and how long its recent idles
+# lasted. Without a governor that can see the next timer, a deep state's
+# slow exit lands on every interrupt: with the periodic tick, the kernel
+# can only choose the ladder governor, and the Spark's model load went
+# from 77 s to 140 s when the deep states came with CPPC alone
+# (2026-12-18).
+CONFIG_CPU_IDLE=y
+CONFIG_CPU_IDLE_GOV_TEO=y
+CONFIG_ARM_PSCI_CPUIDLE=y
+
+# CPU frequency, following load (schedutil): without a driver the CPUs
+# stay at the clock the firmware started them at. On an ACPI machine, such
+# as the Spark, the driver is CPPC, as its firmware describes in _CPC; on
+# one that describes none, such as QEMU, it does nothing. It needs the
+# ACPI processor driver, the PCC mailbox for firmware that reaches its
+# CPPC registers through one, and the AMU above for firmware that reads
+# its feedback counters through them, as the Spark's does: without the
+# AMU the kernel rejects the whole _CPC, at debug level only, and no
+# driver loads (2026-12-18). The AMU also tells the scheduler the clock
+# each CPU actually ran at (frequency invariance). The Jetson's driver is
+# below, with its board.
+CONFIG_CPU_FREQ=y
+CONFIG_CPU_FREQ_GOV_SCHEDUTIL=y
+CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL=y
+CONFIG_ACPI_PROCESSOR=y
+CONFIG_PCC=y
+CONFIG_ACPI_CPPC_CPUFREQ=y
+CONFIG_ACPI_CPPC_CPUFREQ_FIE=y
+
+# Unix sockets, which programs use to reach the store. They need the
+# networking core, though nothing here uses a network yet.
+CONFIG_NET=y
+CONFIG_UNIX=y
+
+# tmpfs, mounted on /run for runtime state such as sockets.
+CONFIG_TMPFS=y
+
+# Disks: the block layer and virtio block devices on QEMU virt's virtio-mmio
+# transport, which the device tree describes.
+CONFIG_BLOCK=y
+CONFIG_BLK_DEV=y
+CONFIG_VIRTIO_MENU=y
+CONFIG_VIRTIO_MMIO=y
+CONFIG_VIRTIO_BLK=y
+
+# Network devices: virtio network cards, managed over netlink. The loopback
+# device comes with the networking core.
+CONFIG_NETDEVICES=y
+CONFIG_NET_CORE=y
+CONFIG_VIRTIO_NET=y
+
+# IPv4, so links can have addresses.
+CONFIG_INET=y
+# Multicast: the network plugin's mDNS responder joins a multicast group,
+# and without this the kernel sends no IGMP reports for it, so a switch
+# that snoops IGMP can drop its traffic.
+CONFIG_IP_MULTICAST=y
+
+# The real-time clock on QEMU virt's PL031, which the kernel reads at boot
+# so the clock starts close to right, and writes back every 11 minutes
+# once the time plugin has marked the clock synchronized.
+CONFIG_RTC_CLASS=y
+CONFIG_RTC_HCTOSYS=y
+CONFIG_RTC_SYSTOHC=y
+CONFIG_RTC_DRV_PL031=y
+# Under UEFI the firmware owns the PL031 and hides it from the kernel,
+# which reads the time through UEFI's runtime services instead.
+CONFIG_RTC_DRV_EFI=y
+
+# inotify, so the service plugin hears when init's status files change
+# instead of reading them over and over.
+CONFIG_INOTIFY_USER=y
+
+# The process events connector, which reports each fork, exec and exit over
+# netlink, for the process plugin.
+CONFIG_CONNECTOR=y
+CONFIG_PROC_EVENTS=y
+
+# GPT partition tables, so a disk's partitions appear as devices of their
+# own, such as /dev/vda1.
+CONFIG_PARTITION_ADVANCED=y
+CONFIG_EFI_PARTITION=y
+
+# UEFI: the kernel's EFI stub makes it a program the firmware starts
+# directly, with the initramfs (INITRAMFS_SOURCE, set per image by xtask)
+# and the command line (CMDLINE) built in. CMDLINE_FORCE ignores anything a
+# boot entry passes, so the command line is part of what gets signed.
+CONFIG_EFI=y
+CONFIG_EFI_STUB=y
+CONFIG_CMDLINE_FORCE=y
+# The kernel's relocations packed as RELR, which the build's linker
+# supports: a smaller image, with the same relocations that KASLR applies
+# as it starts. A default allnoconfig turned off.
+CONFIG_RELR=y
+# `dtb=` on the command line: the EFI stub loads the device tree from the
+# EFI partition and hands the kernel that one instead of the firmware's.
+# The Jetson's image uses it, since NVIDIA's firmware passes its own
+# downstream tree. The stub refuses it whenever Secure Boot is on, so it
+# only works until the board's firmware carries our tree itself.
+CONFIG_EFI_ARMSTUB_DTB_LOADER=y
+
+# UEFI variables, read and written through efivarfs, which is how the boot
+# plugin chooses the slot to boot; and FAT, for the EFI partition the slots
+# live on.
+CONFIG_EFIVAR_FS=y
+CONFIG_FAT_FS=y
+CONFIG_VFAT_FS=y
+CONFIG_NLS_CODEPAGE_437=y
+CONFIG_NLS_ISO8859_1=y
+
+# The kernel's last words, kept across a crash: pstore writes the end of
+# its log at an oops or a panic into UEFI variables (efi-pstore), any UEFI
+# board's with no setup, compressed, and the next boot reads them back
+# from /sys/fs/pstore, decompressed, which init mounts for the kernel
+# plugin alone (kernel.Crash.v1.state). A crash's worth of variables is
+# written once and erased once kept.
+CONFIG_PSTORE=y
+CONFIG_PSTORE_COMPRESS=y
+CONFIG_EFI_VARS_PSTORE=y
+# And so, as KSPP asks, any oops is a panic: with panic=-1 on the command
+# line the machine writes its dump and restarts at once, rather than run
+# on half broken until the watchdog acts.
+CONFIG_PANIC_ON_OOPS=y
+
+# PCI, which QEMU virt's watchdog sits on, as GPUs and accelerators will,
+# and the Intel 6300ESB watchdog QEMU emulates.
+CONFIG_PCI=y
+CONFIG_PCI_HOST_GENERIC=y
+CONFIG_WATCHDOG=y
+CONFIG_I6300ESB_WDT=y
+
+# ACPI: how arm64 servers describe their hardware, PCIe and GPUs included,
+# instead of a device tree. The firmware passes its tables, and the kernel
+# finds the console, the virtio devices and the PCI host bridge through
+# them. The device tree support stays, for boards that have one.
+CONFIG_ACPI=y
+
+# Server hardware: every CPU, NVMe disks, virtio devices on PCI as clouds
+# and QEMU's PCI machines give them, and the common server NICs (NVIDIA
+# Mellanox ConnectX, Intel E800 and 10G, Broadcom NetXtreme). Built in:
+# the node loads no modules of its own.
+CONFIG_SMP=y
+CONFIG_PCI_MSI=y
+CONFIG_PCIEPORTBUS=y
+CONFIG_BLK_DEV_NVME=y
+CONFIG_VIRTIO_PCI=y
+CONFIG_ETHERNET=y
+CONFIG_NET_VENDOR_MELLANOX=y
+CONFIG_MLX5_CORE=y
+CONFIG_MLX5_CORE_EN=y
+CONFIG_NET_VENDOR_INTEL=y
+CONFIG_ICE=y
+CONFIG_IXGBE=y
+CONFIG_NET_VENDOR_BROADCOM=y
+CONFIG_BNXT=y
+
+# Filesystems for data, such as model files: ext4 and XFS.
+CONFIG_EXT4_FS=y
+CONFIG_XFS_FS=y
+
+# What isolating and limiting workloads takes: cgroup v2 with its memory,
+# CPU, I/O, PID and cpuset controllers, pressure stall information,
+# namespaces, and seccomp filters.
+CONFIG_CGROUPS=y
+CONFIG_MEMCG=y
+CONFIG_BLK_CGROUP=y
+CONFIG_CGROUP_SCHED=y
+CONFIG_FAIR_GROUP_SCHED=y
+CONFIG_CFS_BANDWIDTH=y
+CONFIG_CGROUP_PIDS=y
+CONFIG_CPUSETS=y
+CONFIG_PSI=y
+CONFIG_NAMESPACES=y
+CONFIG_UTS_NS=y
+CONFIG_SYSVIPC=y
+CONFIG_POSIX_MQUEUE=y
+CONFIG_IPC_NS=y
+CONFIG_PID_NS=y
+CONFIG_NET_NS=y
+CONFIG_USER_NS=y
+CONFIG_TIME_NS=y
+CONFIG_SECCOMP=y
+CONFIG_SECCOMP_FILTER=y
+
+# Modules only if signed: the build signs every module with a key made for
+# that build and thrown away, and the kernel refuses any other. The node
+# ships none; a driver that can't be built in, such as a GPU's, can come
+# later as a signed extension.
+CONFIG_MODULES=y
+CONFIG_MODULE_SIG=y
+CONFIG_MODULE_SIG_FORCE=y
+CONFIG_MODULE_SIG_ALL=y
+CONFIG_MODULE_SIG_SHA512=y
+
+# Hardening, after the Kernel Self Protection Project's recommendations:
+# memory layout randomized, kernel text and data
+# read-only, the stack protected, arm64's pointer authentication, and its
+# branch target identification for programs (not for the kernel itself,
+# which GCC can't build with it: see "Away from what's asked"), memory
+# zeroed on allocation, copies to and from
+# user space and the allocator's lists checked, a corrupted list stops the
+# kernel, and a sampling memory-error detector runs in production.
+CONFIG_RANDOMIZE_BASE=y
+CONFIG_RANDOMIZE_KSTACK_OFFSET_DEFAULT=y
+CONFIG_STRICT_KERNEL_RWX=y
+CONFIG_STRICT_MODULE_RWX=y
+CONFIG_VMAP_STACK=y
+CONFIG_STACKPROTECTOR=y
+CONFIG_STACKPROTECTOR_STRONG=y
+CONFIG_ARM64_BTI=y
+CONFIG_ARM64_PTR_AUTH=y
+CONFIG_ARM64_PTR_AUTH_KERNEL=y
+CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y
+CONFIG_ZERO_CALL_USED_REGS=y
+CONFIG_FORTIFY_SOURCE=y
+CONFIG_HARDENED_USERCOPY=y
+CONFIG_SLAB_FREELIST_RANDOM=y
+CONFIG_SLAB_FREELIST_HARDENED=y
+CONFIG_SHUFFLE_PAGE_ALLOCATOR=y
+CONFIG_LIST_HARDENED=y
+CONFIG_BUG_ON_DATA_CORRUPTION=y
+CONFIG_DEBUG_KERNEL=y
+CONFIG_SCHED_STACK_END_CHECK=y
+# Stack variables zeroed at function entry, memory zeroed when freed as
+# well as when allocated, and an array index out of bounds traps rather
+# than reading or writing past the end.
+CONFIG_INIT_STACK_ALL_ZERO=y
+CONFIG_INIT_ON_FREE_DEFAULT_ON=y
+CONFIG_UBSAN=y
+CONFIG_UBSAN_BOUNDS=y
+CONFIG_UBSAN_TRAP=y
+CONFIG_KFENCE=y
+# Hardening allnoconfig turned off with its defaults: hardened usercopy
+# from boot (HARDENED_USERCOPY above only builds it; without this it runs
+# only when the command line says hardened_usercopy=1, which ours never
+# did), the kernel's messages for root only, kmalloc's size buckets kept
+# apart for each caller that copies user data in (so one can't be sprayed
+# to reach another's objects), modules placed anywhere in a 2 GiB region
+# rather than near the kernel, a fault in constant time when a program
+# touches a kernel address (E0PD, against timing the kernel's layout
+# out), and PAN extended to programs' execute-only memory (EPAN).
+CONFIG_HARDENED_USERCOPY_DEFAULT_ON=y
+CONFIG_SECURITY_DMESG_RESTRICT=y
+CONFIG_SLAB_BUCKETS=y
+CONFIG_RANDOMIZE_MODULE_REGION_FULL=y
+CONFIG_ARM64_E0PD=y
+CONFIG_ARM64_EPAN=y
+CONFIG_STATIC_USERMODEHELPER=y
+CONFIG_BPF_SYSCALL=y
+CONFIG_BPF_JIT=y
+CONFIG_BPF_JIT_ALWAYS_ON=y
+CONFIG_BPF_UNPRIV_DEFAULT_OFF=y
+# More of KSPP's, from the kernel requirements audit (2026-12-18): SYN
+# cookies, so a flood of half-open connections can't fill the queue; a
+# check as the kernel starts that none of its memory is both writable and
+# executable; nothing mapped in a program's lowest 64 KiB, so a kernel
+# bug that follows a null pointer can't land in memory a program chose;
+# the kernel's lists, notifier chains, scatterlists and address
+# conversions checked as they're used; and kmalloc's caches split by
+# where they're called from, so one caller's overflow can't reach
+# another's objects.
+CONFIG_SYN_COOKIES=y
+CONFIG_DEBUG_WX=y
+CONFIG_DEFAULT_MMAP_MIN_ADDR=65536
+CONFIG_DEBUG_LIST=y
+CONFIG_DEBUG_NOTIFIERS=y
+CONFIG_DEBUG_SG=y
+CONFIG_DEBUG_VIRTUAL=y
+CONFIG_KMALLOC_PARTITION_CACHES=y
+
+# eBPF probes on the kernel's tracepoints and functions, for the facts
+# generators publish: what the kernel sees happen (packets received and
+# dropped, neighbors, disk requests, system calls refused, OOM kills), which
+# no log holds. BPF programs that attach to events need perf events, and the
+# kernel builds them only with kprobe (or uprobe) events, which need
+# ftrace's tracing core; system calls' tracepoints need FTRACE_SYSCALLS.
+# Loading one still needs privilege: unprivileged BPF stays off.
+CONFIG_PERF_EVENTS=y
+CONFIG_FTRACE=y
+CONFIG_KPROBES=y
+CONFIG_KPROBE_EVENTS=y
+CONFIG_BPF_EVENTS=y
+CONFIG_FTRACE_SYSCALLS=y
+
+# Security modules: Yama restricts ptrace, Landlock lets each program
+# sandbox itself, and lockdown keeps root from changing the running kernel
+# (unsigned modules or kexec, /dev/mem, ACPI table overrides), always:
+# mainline arm64 has no switch to tie it to Secure Boot. No SELinux or
+# AppArmor: there is no policy to load.
+CONFIG_SECURITY=y
+CONFIG_SECURITY_YAMA=y
+CONFIG_SECURITY_LANDLOCK=y
+CONFIG_SECURITY_LOCKDOWN_LSM=y
+CONFIG_SECURITY_LOCKDOWN_LSM_EARLY=y
+CONFIG_LOCK_DOWN_KERNEL_FORCE_INTEGRITY=y
+
+# The TPM, through the TIS interface the firmware's ACPI tables describe,
+# and securityfs, where the kernel shows the firmware's measurement log:
+# what it measured into the TPM as it booted, the UKI included.
+CONFIG_TCG_TPM=y
+CONFIG_TCG_TIS=y
+CONFIG_SECURITYFS=y
+
+# Encrypted partitions: the device mapper's crypt target, AES-XTS with
+# arm64's AES instructions, and the crypto sockets (AF_ALG) through which
+# the node reads and writes LUKS2 headers with the kernel's own hashes and
+# ciphers.
+CONFIG_MD=y
+CONFIG_BLK_DEV_DM=y
+CONFIG_DM_CRYPT=y
+CONFIG_CRYPTO_XTS=y
+CONFIG_CRYPTO_AES_ARM64_CE_BLK=y
+CONFIG_CRYPTO_SHA256=y
+CONFIG_CRYPTO_HMAC=y
+CONFIG_CRYPTO_USER_API_HASH=y
+CONFIG_CRYPTO_USER_API_SKCIPHER=y
+
+# Extensions: read-only EROFS images, each under the device mapper's verity
+# target, which checks every block it reads against a hash tree whose root
+# hash the signed boot image pins. A block that doesn't match is an I/O
+# error, never data. EROFS sits under the miscellaneous filesystems menu.
+CONFIG_DM_VERITY=y
+CONFIG_MISC_FILESYSTEMS=y
+CONFIG_EROFS_FS=y
+
+# IMA: the kernel measures every program before it runs, into PCR 10, and
+# keeps the list, so a TPM quote covers everything that has run since boot,
+# not only what booted. init sets the policy (see `ima_policy`); the
+# measurement template is ima-ng, with SHA-256 file digests.
+CONFIG_INTEGRITY=y
+CONFIG_IMA=y
+CONFIG_IMA_DEFAULT_HASH_SHA256=y
+# IMA starts after the drivers whose probe waited on another: a TPM behind
+# the firmware's FF-A interface (the Spark's) is found only once FF-A's own
+# driver is, and IMA started before it measures into no TPM ("TPM-bypass"),
+# as on the Spark's first boot. NVIDIA's DGX OS kernel sets it too. What
+# IMA could miss by starting later is a helper the kernel runs while it
+# starts (modprobe, for request_module); the image has none to run.
+CONFIG_IMA_INIT_LATE_SYNC=y
+# And appraises: it refuses to run a program that isn't the signed image's
+# (on its rootfs) or a verified extension's (EROFS over dm-verity), so a
+# program written anywhere else, or made in memory, never runs. The policy
+# is init's, written once: no IMA_WRITE_POLICY, so it can't change after.
+CONFIG_IMA_APPRAISE=y
+
+# The Jetson Orin Nano developer kit (Tegra234), described by mainline's
+# device tree, tegra234-p3768-0000+p3767-0005. On other machines none of
+# this finds its hardware, so nothing of it starts.
+#
+# The SoC, with its pin controller and power management controller.
+CONFIG_ARCH_TEGRA=y
+CONFIG_ARCH_TEGRA_234_SOC=y
+# The BPMP, the firmware processor that owns every clock, reset and power
+# domain, reached through the HSP mailboxes. Nothing else starts without
+# it. Its I2C bus reaches the power management chip.
+CONFIG_MAILBOX=y
+CONFIG_TEGRA_HSP_MBOX=y
+CONFIG_TEGRA_BPMP=y
+# The SoC's system RAM, where the BPMP's message channels are: without the
+# SRAM driver the BPMP waits for them forever, and with it everything that
+# needs a clock, a reset or a power domain.
+CONFIG_SRAM=y
+# The fuses' NVMEM provider: without it tegra-fuse fails to probe, and
+# nvgpu can't read which of the GPU's clusters are fused off.
+CONFIG_NVMEM=y
+CONFIG_I2C=y
+CONFIG_I2C_TEGRA_BPMP=y
+# The console: the debug UART on the button header is the combined UART
+# the SPE firmware shares between the boot stages and Linux, ttyTCU0.
+CONFIG_SERIAL_TEGRA_TCU=y
+CONFIG_SERIAL_TEGRA_TCU_CONSOLE=y
+# GPIOs and fixed regulators, which switch on power to the PCIe slots.
+CONFIG_GPIO_TEGRA186=y
+CONFIG_REGULATOR=y
+CONFIG_REGULATOR_FIXED_VOLTAGE=y
+# The PCIe controllers, which the NVMe slots and the Ethernet sit on, and
+# the onboard Ethernet, a Realtek RTL8111.
+CONFIG_PCIE_TEGRA194_HOST=y
+CONFIG_NET_VENDOR_REALTEK=y
+CONFIG_R8169=y
+# The IOMMU, so a PCIe device reaches only the memory the kernel maps for
+# it, and the memory controller it reports faults through (the memory
+# controller's bandwidth requests come with it).
+CONFIG_IOMMU_SUPPORT=y
+CONFIG_ARM_SMMU=y
+CONFIG_MEMORY=y
+CONFIG_TEGRA_MC=y
+# The hardware watchdog, in the Tegra186 timer block.
+CONFIG_WATCHDOG_CORE=y
+CONFIG_TEGRA186_TIMER=y
+# The battery-backed real-time clock, in the power management chip.
+CONFIG_RTC_DRV_NVIDIA_VRS10=y
+# Cooling: the BPMP's temperature sensors drive the fan through PWM, as the
+# device tree's thermal zones say.
+CONFIG_THERMAL=y
+CONFIG_THERMAL_OF=y
+CONFIG_TEGRA_BPMP_THERMAL=y
+CONFIG_PWM=y
+CONFIG_PWM_TEGRA=y
+CONFIG_HWMON=y
+CONFIG_SENSORS_PWM_FAN=y
+# CPU frequency through the BPMP (CPU_FREQ and schedutil are above, with
+# the CPUs).
+CONFIG_ARM_TEGRA194_CPUFREQ=y
+# What NVIDIA's GPU driver for the Jetson's GA10B needs from the kernel.
+# The driver itself is NVIDIA's, built beside the kernel as signed modules
+# (nvgpu.sh), since mainline has none for this GPU.
+#
+# DRM, for NVIDIA's tegra-drm, whose render node is how CUDA finds the
+# GPU; and the buffers and fences the GPU shares with the CPU.
+CONFIG_DRM=y
+CONFIG_SYNC_FILE=y
+CONFIG_DMA_SHARED_BUFFER=y
+# Mainline's own Tegra DRM, as a module never shipped: it brings the host1x
+# context bus (built in) and the KMS helpers (a module, which is shipped)
+# that NVIDIA's host1x and tegra-drm use.
+CONFIG_DRM_TEGRA=m
+# The GPU's clock, by load, through devfreq; and the persistent memory
+# API, whose cache maintenance nvmap uses.
+CONFIG_PM_DEVFREQ=y
+# The userspace devfreq governor, which NVIDIA's tegra-drm engines (VIC,
+# NVDEC and the rest) ask for by name: without it they fail to probe,
+# and VIC's failure corrupts host1x's list of clients.
+CONFIG_DEVFREQ_GOV_USERSPACE=y
+# The contiguous memory allocator, for nvgpu's physically contiguous
+# buffers, such as the compression bit cache it allocates at the GPU's
+# first power-on: without it that allocation fails and the GPU never
+# powers on. It reserves nothing unless the command line asks (cma=),
+# which only the Jetson's board does.
+# The hung-task and soft-lockup detectors: a task blocked in the kernel
+# for longer than hung_task_timeout_secs, or a CPU stuck without
+# scheduling, has its stack printed, so a hang says where it is (the
+# Jetson's fTPM stalls a boot's first TPM calls, 2026-12-13).
+# The kernel's audit, so Landlock says what it refused, and to whom, in
+# the kernel's log (no audit daemon: the records go to printk).
+CONFIG_AUDIT=y
+# PCIe Advanced Error Reporting, and RAS for its ras/aer_event tracepoint:
+# a probe reports errors on a device's PCIe link (the Jetson's
+# onboard Ethernet stalls under load, 2026-12-13, with nothing logged).
+CONFIG_PCIEAER=y
+CONFIG_RAS=y
+# /proc/<pid>/mem writes obey the page's protection, never forced through
+# read-only or executable pages: a program can't rewrite its own code after
+# IMA appraised it, even where its sandbox lets it write under /proc/self.
+CONFIG_PROC_MEM_NO_FORCE=y
+CONFIG_DETECT_HUNG_TASK=y
+CONFIG_SOFTLOCKUP_DETECTOR=y
+CONFIG_LOCKUP_DETECTOR=y
+CONFIG_CMA=y
+CONFIG_DMA_CMA=y
+CONFIG_CMA_SIZE_MBYTES=0
+CONFIG_ARM64_PMEM=y
+# debugfs, whose functions nvmap and nvgpu call, compiled in but never
+# reachable: ALLOW_NONE registers no filesystem.
+CONFIG_DEBUG_FS=y
+CONFIG_DEBUG_FS_ALLOW_NONE=y
+# The Jetson's TPM, NVIDIA's fTPM, which runs in OP-TEE, the trusted OS
+# beside Linux: OP-TEE's driver, which reaches it by SMC calls (described
+# in the device tree, kernel/optee.dtsi), and the fTPM's, which shows it as
+# a TPM once OP-TEE lists it: after our supplicant, the tee program, opens
+# OP-TEE's supplicant device, on a board that keeps OP-TEE's files through
+# Linux (`tee=ree`).
+CONFIG_TEE=y
+CONFIG_OPTEE=y
+CONFIG_TCG_FTPM_TEE=y
+
+# The DGX Spark (GB10), described by its firmware's ACPI tables, with
+# NVIDIA's GB10 patches (patches/linux-gb10-*.patch). Drivers bind only
+# to the devices ACPI lists, so elsewhere most of this lies idle; the
+# screen console and the TPM interfaces serve any board that has them.
+#
+# The SoC's MediaTek side: its menus, and the pin controller whose
+# interrupts the USB controllers and the ConnectX-7 slot wake through.
+CONFIG_ARCH_MEDIATEK=y
+CONFIG_PINCTRL_MT8901=y
+# The I2C controllers, through ACPI, which reach the board's small
+# devices. Not its SPI controllers' driver (SPI_MT65XX): they need the
+# Power Wrap, which boards/spark keeps off as NVIDIA's own boot line does,
+# so it only fails to probe them, as it does on DGX OS, and nothing the
+# node uses is on SPI. SPI itself stays, for a TPM on SPI elsewhere.
+CONFIG_I2C_MT65XX=y
+CONFIG_SPI=y
+# The embedded controller, reached through Arm's FF-A firmware interface:
+# ACPI devices that wait on it (power, thermal) appear only once it does.
+CONFIG_ARM_FFA_TRANSPORT=y
+CONFIG_ACPI_FFH=y
+CONFIG_ARM64_PLATFORM_DEVICES=y
+CONFIG_NVIDIA_FFA_EC=y
+# USB: the SoC's xHCI controllers, and USB keyboards, for the console.
+# Without NVIDIA's patches no USB device appears on a Spark. The Power Wrap
+# and its SSPM firmware interface are built because the MT8901 xHCI driver
+# depends on them, but boards/spark keeps the Power Wrap from starting, as
+# NVIDIA's own boot line does: without its control, xhci-mtk-v2 runs the
+# controllers as plain xHCI, as the firmware left them.
+CONFIG_USB_SUPPORT=y
+CONFIG_USB=y
+CONFIG_USB_XHCI_HCD=y
+CONFIG_MTK_SSPM_CI=y
+CONFIG_MTK_POWER_WRAP=y
+CONFIG_USB_XHCI_MTK_V2=y
+CONFIG_HID_SUPPORT=y
+CONFIG_HID=y
+CONFIG_HID_GENERIC=y
+CONFIG_USB_HID=y
+# The console on the screen: the firmware's framebuffer (UEFI's GOP) as
+# a simple DRM device, with the framebuffer console on a virtual terminal,
+# console=tty0. The firmware has a console UART (ttyS0, an 8250 at
+# 0x16A00000, 921600 baud, in its SPCR table), but it isn't brought out
+# on the case, so the screen and a USB keyboard are the node's own
+# console, where break-glass recovery is.
+CONFIG_DRM_SIMPLEDRM=y
+CONFIG_SYSFB_SIMPLEFB=y
+CONFIG_DRM_FBDEV_EMULATION=y
+CONFIG_FRAMEBUFFER_CONSOLE=y
+CONFIG_VT=y
+CONFIG_VT_CONSOLE=y
+# The ConnectX-7's PCIe slot, which the firmware brings up through a
+# hotplug driver of NVIDIA's: without it the card can vanish.
+CONFIG_MTK_PCIE_HOTPLUG=y
+# The IOMMU, Arm's SMMUv3, with NVIDIA's quirk that gives the GPU a DMA
+# domain. (IOMMU_SUPPORT is set above.) And its shared virtual addressing,
+# which brings the kernel's MMU notifiers: NVIDIA's unified memory driver,
+# nvidia-uvm, which CUDA needs, follows processes' memory through them, and
+# doesn't build without them.
+CONFIG_ARM_SMMU_V3=y
+CONFIG_ARM_SMMU_V3_SVA=y
+# PCIe's address translation services, which the SMMU offers the GPU
+# through them (ATS, with PRI for its page requests and PASID for its
+# address spaces): GB10's GPU reaches the memory it shares with the CPU
+# through them, and without them its security processor can't boot GSP
+# from system memory ("SEC2 boot cmds failed", the Spark's first GPU
+# boot). DGX OS's kernel has them. (PCI_ATS itself has no prompt: these
+# select it.)
+CONFIG_PCI_PRI=y
+CONFIG_PCI_PASID=y
+# The hardware watchdog, Arm's SBSA generic watchdog, which the firmware's
+# ACPI tables describe.
+CONFIG_ARM_SBSA_WATCHDOG=y
+# The TPM's other interfaces, beside TIS: behind the firmware (CRB, as
+# Arm servers have, reached by ACPI or through Arm's FF-A interface, as
+# DGX OS's kernel carries), on SPI and on I2C. A running Spark showed no
+# TPM at all, likely switched off in its firmware's setup, so which one
+# it uses is still unknown; these cost little and fit most boards.
+CONFIG_TCG_CRB=y
+CONFIG_TCG_ARM_CRB_FFA=y
+CONFIG_TCG_TIS_SPI=y
+CONFIG_TCG_TIS_I2C=y
+
+# Defaults left off. The build starts from allnoconfig, which turns off
+# every option whose default is on; `cargo xtask kernel` fails unless each
+# one that our options make reachable is named in this file, either set
+# above or listed here, so none is dropped without a reason.
+
+# Proposed in the kernel config audit of 2026-12-18, each waiting for a
+# yes: CPU performance counters (for eBPF and perf), the kernel's random
+# sources beside the CPU (the TPM's, Arm's TRNG firmware call), memory
+# compaction (huge pages and the GPU drivers' contiguous allocations),
+# the scheduler's view of the CPUs' clusters, and ACPI thermal zones.
+# CONFIG_ARM_PMU is not set
+# CONFIG_HW_RANDOM is not set
+# CONFIG_COMPACTION is not set
+# CONFIG_SCHED_MC is not set
+# CONFIG_SCHED_CLUSTER is not set
+# CONFIG_ACPI_THERMAL is not set
+
+# Off for security: ACPI tables changed from outside the signed image,
+# IMA's appraisal mode set on the command line, /dev/mem and /dev/port,
+# legacy terminals and TIOCSTI, line disciplines loaded on demand, the old
+# brk layout, reading and writing another process's memory
+# (process_vm_readv), scripts run by #! (the node runs none), writes to a
+# mounted block device, block devices made on demand, merged slab caches
+# (slab_nomerge, as KSPP asks), EROFS mounted straight from a file (an
+# image mounts only over dm-verity), the fuses in sysfs, and obsolete
+# ciphers over AF_ALG.
+# CONFIG_ACPI_TABLE_UPGRADE is not set
+# CONFIG_EFI_CUSTOM_SSDT_OVERLAYS is not set
+# CONFIG_IMA_APPRAISE_BOOTPARAM is not set
+# CONFIG_DEVMEM is not set
+# CONFIG_STRICT_DEVMEM is not set
+# CONFIG_DEVPORT is not set
+# CONFIG_LEGACY_PTYS is not set
+# CONFIG_LEGACY_TIOCSTI is not set
+# CONFIG_LDISC_AUTOLOAD is not set
+# CONFIG_COMPAT_BRK is not set
+# CONFIG_CROSS_MEMORY_ATTACH is not set
+# CONFIG_BINFMT_SCRIPT is not set
+# CONFIG_BLK_DEV_WRITE_MOUNTED is not set
+# CONFIG_BLOCK_LEGACY_AUTOLOAD is not set
+# CONFIG_SLAB_MERGE_DEFAULT is not set
+# CONFIG_EROFS_FS_BACKED_BY_FILE is not set
+# CONFIG_NVMEM_SYSFS is not set
+# CONFIG_CRYPTO_USER_API_ENABLE_OBSOLETE is not set
+
+# Not on our boards: other SoCs (other Tegras, and the MediaTek parts the
+# Spark's SoC menu offers; Tegra's CBB stays off, as NVIDIA's own boot line
+# keeps it), other network vendors, wireless, USB network adapters, PCI USB
+# controllers, laptops' ACPI devices, PS/2 and non-USB keyboards and mice,
+# HID over I2C, legacy virtio, network filesystems, vhost, suspend, swap,
+# CPU hotplug, SMT, the CPUs' SME (none of ours has it), I/O schedulers
+# (none suits NVMe), MBR partitions (the node's disks are GPT), compressed
+# initramfs (ours is built in as is), ext2 through the ext4 driver, and compressed or
+# xattr EROFS (extension images are plain).
+# CONFIG_ACPI_AC is not set
+# CONFIG_ACPI_BATTERY is not set
+# CONFIG_ACPI_CONTAINER is not set
+# CONFIG_ACPI_FAN is not set
+# CONFIG_ACPI_I2C_OPREGION is not set
+# CONFIG_ACPI_PCC is not set
+# CONFIG_ACPI_PRMT is not set
+# CONFIG_ARCH_TEGRA_132_SOC is not set
+# CONFIG_ARCH_TEGRA_186_SOC is not set
+# CONFIG_ARCH_TEGRA_194_SOC is not set
+# CONFIG_ARCH_TEGRA_210_SOC is not set
+# CONFIG_ARCH_TEGRA_238_SOC is not set
+# CONFIG_ARCH_TEGRA_241_SOC is not set
+# CONFIG_ARCH_TEGRA_264_SOC is not set
+# CONFIG_ARM64_SME is not set
+# CONFIG_ARM_MEDIATEK_CPUFREQ_HW is not set
+# CONFIG_COMMON_CLK_MEDIATEK_FHCTL is not set
+# CONFIG_COMMON_CLK_MT2712 is not set
+# CONFIG_COMMON_CLK_MT6765 is not set
+# CONFIG_COMMON_CLK_MT6779 is not set
+# CONFIG_COMMON_CLK_MT6795 is not set
+# CONFIG_COMMON_CLK_MT6797 is not set
+# CONFIG_COMMON_CLK_MT7622 is not set
+# CONFIG_COMMON_CLK_MT7981 is not set
+# CONFIG_COMMON_CLK_MT7986 is not set
+# CONFIG_COMMON_CLK_MT7988 is not set
+# CONFIG_COMMON_CLK_MT8167 is not set
+# CONFIG_COMMON_CLK_MT8173 is not set
+# CONFIG_COMMON_CLK_MT8183 is not set
+# CONFIG_COMMON_CLK_MT8186 is not set
+# CONFIG_COMMON_CLK_MT8188 is not set
+# CONFIG_COMMON_CLK_MT8192 is not set
+# CONFIG_COMMON_CLK_MT8195 is not set
+# CONFIG_COMMON_CLK_MT8196 is not set
+# CONFIG_COMMON_CLK_MT8365 is not set
+# CONFIG_COMMON_CLK_MT8516 is not set
+# CONFIG_EROFS_FS_XATTR is not set
+# CONFIG_EROFS_FS_ZIP is not set
+# CONFIG_EXT4_USE_FOR_EXT2 is not set
+# CONFIG_GPIO_TEGRA is not set
+# CONFIG_HOTPLUG_CPU is not set
+# CONFIG_I2C_HID is not set
+# CONFIG_INPUT_KEYBOARD is not set
+# CONFIG_INPUT_MOUSE is not set
+# CONFIG_MEDIATEK_WATCHDOG is not set
+# CONFIG_MQ_IOSCHED_DEADLINE is not set
+# CONFIG_MQ_IOSCHED_KYBER is not set
+# CONFIG_MSDOS_PARTITION is not set
+# CONFIG_MST_IRQ is not set
+# CONFIG_MTK_GPUEB_MBOX is not set
+# CONFIG_MTK_INFRACFG is not set
+# CONFIG_MTK_MFG_PM_DOMAIN is not set
+# CONFIG_MTK_MMSYS is not set
+# CONFIG_MTK_SCPSYS is not set
+# CONFIG_MTK_SCPSYS_PM_DOMAINS is not set
+# CONFIG_NETWORK_FILESYSTEMS is not set
+# CONFIG_NET_VENDOR_3COM is not set
+# CONFIG_NET_VENDOR_ADAPTEC is not set
+# CONFIG_NET_VENDOR_ADI is not set
+# CONFIG_NET_VENDOR_AGERE is not set
+# CONFIG_NET_VENDOR_ALACRITECH is not set
+# CONFIG_NET_VENDOR_ALIBABA is not set
+# CONFIG_NET_VENDOR_AMAZON is not set
+# CONFIG_NET_VENDOR_AMD is not set
+# CONFIG_NET_VENDOR_AQUANTIA is not set
+# CONFIG_NET_VENDOR_ARC is not set
+# CONFIG_NET_VENDOR_ASIX is not set
+# CONFIG_NET_VENDOR_ATHEROS is not set
+# CONFIG_NET_VENDOR_BROCADE is not set
+# CONFIG_NET_VENDOR_CADENCE is not set
+# CONFIG_NET_VENDOR_CAVIUM is not set
+# CONFIG_NET_VENDOR_CHELSIO is not set
+# CONFIG_NET_VENDOR_CISCO is not set
+# CONFIG_NET_VENDOR_CORTINA is not set
+# CONFIG_NET_VENDOR_DAVICOM is not set
+# CONFIG_NET_VENDOR_DEC is not set
+# CONFIG_NET_VENDOR_DLINK is not set
+# CONFIG_NET_VENDOR_EMULEX is not set
+# CONFIG_NET_VENDOR_ENGLEDER is not set
+# CONFIG_NET_VENDOR_EZCHIP is not set
+# CONFIG_NET_VENDOR_FUNGIBLE is not set
+# CONFIG_NET_VENDOR_GOOGLE is not set
+# CONFIG_NET_VENDOR_HISILICON is not set
+# CONFIG_NET_VENDOR_HUAWEI is not set
+# CONFIG_NET_VENDOR_I825XX is not set
+# CONFIG_NET_VENDOR_LITEX is not set
+# CONFIG_NET_VENDOR_MARVELL is not set
+# CONFIG_NET_VENDOR_META is not set
+# CONFIG_NET_VENDOR_MICREL is not set
+# CONFIG_NET_VENDOR_MICROCHIP is not set
+# CONFIG_NET_VENDOR_MICROSEMI is not set
+# CONFIG_NET_VENDOR_MICROSOFT is not set
+# CONFIG_NET_VENDOR_MUCSE is not set
+# CONFIG_NET_VENDOR_MYRI is not set
+# CONFIG_NET_VENDOR_NATSEMI is not set
+# CONFIG_NET_VENDOR_NETRONOME is not set
+# CONFIG_NET_VENDOR_NI is not set
+# CONFIG_NET_VENDOR_NVIDIA is not set
+# CONFIG_NET_VENDOR_OKI is not set
+# CONFIG_NET_VENDOR_PENSANDO is not set
+# CONFIG_NET_VENDOR_QLOGIC is not set
+# CONFIG_NET_VENDOR_QUALCOMM is not set
+# CONFIG_NET_VENDOR_RDC is not set
+# CONFIG_NET_VENDOR_RENESAS is not set
+# CONFIG_NET_VENDOR_ROCKER is not set
+# CONFIG_NET_VENDOR_SAMSUNG is not set
+# CONFIG_NET_VENDOR_SEEQ is not set
+# CONFIG_NET_VENDOR_SILAN is not set
+# CONFIG_NET_VENDOR_SIS is not set
+# CONFIG_NET_VENDOR_SMSC is not set
+# CONFIG_NET_VENDOR_SOCIONEXT is not set
+# CONFIG_NET_VENDOR_SOLARFLARE is not set
+# CONFIG_NET_VENDOR_STMICRO is not set
+# CONFIG_NET_VENDOR_SUN is not set
+# CONFIG_NET_VENDOR_SYNOPSYS is not set
+# CONFIG_NET_VENDOR_TEHUTI is not set
+# CONFIG_NET_VENDOR_TI is not set
+# CONFIG_NET_VENDOR_VERTEXCOM is not set
+# CONFIG_NET_VENDOR_VIA is not set
+# CONFIG_NET_VENDOR_WANGXUN is not set
+# CONFIG_NET_VENDOR_WIZNET is not set
+# CONFIG_NET_VENDOR_XILINX is not set
+# CONFIG_NET_VENDOR_ZTE is not set
+# CONFIG_PINCTRL_MT2712 is not set
+# CONFIG_PINCTRL_MT6765 is not set
+# CONFIG_PINCTRL_MT6779 is not set
+# CONFIG_PINCTRL_MT6795 is not set
+# CONFIG_PINCTRL_MT6797 is not set
+# CONFIG_PINCTRL_MT6858 is not set
+# CONFIG_PINCTRL_MT6878 is not set
+# CONFIG_PINCTRL_MT6893 is not set
+# CONFIG_PINCTRL_MT7622 is not set
+# CONFIG_PINCTRL_MT7981 is not set
+# CONFIG_PINCTRL_MT7986 is not set
+# CONFIG_PINCTRL_MT7988 is not set
+# CONFIG_PINCTRL_MT8167 is not set
+# CONFIG_PINCTRL_MT8173 is not set
+# CONFIG_PINCTRL_MT8183 is not set
+# CONFIG_PINCTRL_MT8186 is not set
+# CONFIG_PINCTRL_MT8188 is not set
+# CONFIG_PINCTRL_MT8189 is not set
+# CONFIG_PINCTRL_MT8192 is not set
+# CONFIG_PINCTRL_MT8195 is not set
+# CONFIG_PINCTRL_MT8196 is not set
+# CONFIG_PINCTRL_MT8365 is not set
+# CONFIG_PINCTRL_MT8516 is not set
+# CONFIG_PINCTRL_TEGRA238 is not set
+# CONFIG_PINCTRL_TEGRA264 is not set
+# CONFIG_POWER_SUPPLY_HWMON is not set
+# CONFIG_RD_BZIP2 is not set
+# CONFIG_RD_GZIP is not set
+# CONFIG_RD_LZ4 is not set
+# CONFIG_RD_LZMA is not set
+# CONFIG_RD_LZO is not set
+# CONFIG_RD_XZ is not set
+# CONFIG_RD_ZSTD is not set
+# CONFIG_SCHED_SMT is not set
+# CONFIG_SERIO is not set
+# CONFIG_SOC_TEGRA_CBB is not set
+# CONFIG_SURFACE_PLATFORMS is not set
+# CONFIG_SUSPEND is not set
+# CONFIG_SWAP is not set
+# CONFIG_USB_NET_DRIVERS is not set
+# CONFIG_USB_PCI is not set
+# CONFIG_VHOST_MENU is not set
+# CONFIG_VIRTIO_PCI_LEGACY is not set
+# CONFIG_WIRELESS is not set
+# CONFIG_WLAN is not set
+# CONFIG_XZ_DEC is not set
+
+# Debugging and build-only switches.
+# CONFIG_ACPI_DEBUG is not set
+# CONFIG_BLK_DEBUG_FS is not set
+# CONFIG_DEBUG_MISC is not set
+# CONFIG_RCU_TRACE is not set
+# CONFIG_PNP_DEBUG_MESSAGES is not set
+# CONFIG_RUNTIME_TESTING_MENU is not set
+# CONFIG_SYMBOLIC_ERRNAME is not set
+# CONFIG_SECTION_MISMATCH_WARN_ONLY is not set
+# CONFIG_STANDALONE is not set
+# CONFIG_PREVENT_FIRMWARE_BUILD is not set
+# CONFIG_LOCALVERSION_AUTO is not set
+# CONFIG_DETECT_HUNG_TASK_BLOCKER is not set
+# CONFIG_TRACEFS_AUTOMOUNT_DEPRECATED is not set
+# CONFIG_CORE_DUMP_DEFAULT_ELF_HEADERS is not set
+
+# Not yet weighed: off as they always were here, now named so that each
+# is a choice someone can revisit.
+# CONFIG_ACPI_BUTTON is not set
+# CONFIG_AF_UNIX_OOB is not set
+# CONFIG_ARM64_GCS is not set
+# CONFIG_ARM64_HAFT is not set
+# CONFIG_ARM64_POE is not set
+# CONFIG_ARM64_RAS_EXTN is not set
+# CONFIG_ARM64_TAGGED_ADDR_ABI is not set
+# CONFIG_ARM_PSCI_CPUIDLE_DOMAIN is not set
+# CONFIG_ARM_SMCCC_SOC_ID is not set
+# CONFIG_BNXT_FLOWER_OFFLOAD is not set
+# CONFIG_BNXT_HWMON is not set
+# CONFIG_BQL is not set
+# CONFIG_CRYPTO_HW is not set
+# CONFIG_DMI is not set
+# CONFIG_DNOTIFY is not set
+# CONFIG_EPROBE_EVENTS is not set
+# CONFIG_ETHTOOL_NETLINK is not set
+# CONFIG_I2C_HELPER_AUTO is not set
+# CONFIG_ICE_HWMON is not set
+# CONFIG_INET_DIAG is not set
+# CONFIG_INITRAMFS_PRESERVE_MTIME is not set
+# CONFIG_IPV6 is not set
+# CONFIG_IXGBE_HWMON is not set
+# CONFIG_MLX5_EN_RXNFC is not set
+# CONFIG_MLX5_MPFS is not set
+# CONFIG_PCPU_DEV_REFCNT is not set
+# CONFIG_PPS is not set
+# CONFIG_PTP_1588_CLOCK is not set
+# CONFIG_RPS is not set
+# CONFIG_RTC_INTF_DEV is not set
+# CONFIG_RTC_INTF_PROC is not set
+# CONFIG_RTC_INTF_SYSFS is not set
+# CONFIG_RTC_NVMEM is not set
+# CONFIG_SCHED_CACHE is not set
+# CONFIG_TEGRA_HOST1X_FIREWALL is not set
+# CONFIG_THERMAL_HWMON is not set
+# CONFIG_UBSAN_BOOL is not set
+# CONFIG_UBSAN_ENUM is not set
+# CONFIG_UPROBE_EVENTS is not set
+# CONFIG_USB_DEFAULT_PERSIST is not set
+# CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED is not set
+# CONFIG_XFS_ONLINE_SCRUB is not set
+
+# Away from what's asked.
+# What KSPP (kernel/kspp), init (init/kernel), a part (its declaration's
+# kernel= lines) or a board asks of the kernel that this one doesn't give,
+# each with why: `cargo xtask kernel` fails on a gap not named here. A
+# config option is named by its own line, as it is set, under a comment
+# naming the source it departs from; a command-line option by a line
+# `# not on the command line: <option>`. This section is the file's last:
+# everything after its header is in it.
+
+# KSPP asks for no modules: the GPUs' drivers are NVIDIA's, built beside
+# the kernel as modules it signs with a key made for that build alone,
+# and init loads them (the Jetson's nvgpu, the Spark's open modules).
+CONFIG_MODULES=y
+
+# KSPP asks for lockdown's confidentiality mode: it would keep our eBPF
+# probes from reading kernel memory. Integrity mode is forced instead.
+# CONFIG_LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY is not set
+
+# KSPP asks for a restart at once after a panic (-1): the command line's
+# panic=-1 does it, forced and signed into the image.
+CONFIG_PANIC_TIMEOUT=0
+
+# KSPP asks for the memory-overwrite request at every start: init must
+# first clear it on a clean shutdown, or the Spark wipes its 128 GB on
+# every reboot. Not yet.
+# CONFIG_RESET_ATTACK_MITIGATION is not set
+
+# KSPP asks for the TPM's random numbers in the kernel's pool: hardware
+# random sources wait on the audit's yes (HW_RANDOM, in "Defaults left
+# off").
+# CONFIG_HW_RANDOM_TPM is not set
+
+# KSPP asks for memory tagging: none of our boards turns MTE on.
+# CONFIG_ARM64_MTE is not set
+# CONFIG_KASAN_HW_TAGS is not set
+
+# KSPP's, not yet: each needs a test on each board. The page table
+# checks, the shadow call stack (GCC builds it on arm64), and PAN by
+# switching TTBR0 for CPUs without hardware PAN; EFI_DISABLE_PCI_DMA can
+# stop a board from booting, and WERROR can break NVIDIA's out-of-tree
+# modules.
+# CONFIG_PAGE_TABLE_CHECK is not set
+# CONFIG_PAGE_TABLE_CHECK_ENFORCED is not set
+# CONFIG_SHADOW_CALL_STACK is not set
+# CONFIG_ARM64_SW_TTBR0_PAN is not set
+# CONFIG_EFI_DISABLE_PCI_DMA is not set
+# CONFIG_WERROR is not set
+
+# KSPP's, which our compiler, GCC, can't build: the kernel's branch target
+# identification (off for every GCC, for a GCC bug, as for Clang 21 and
+# later); control-flow integrity, local bounds checks and PAC patched into
+# the shadow call stack (Clang only); and GCC's plugins (latent entropy,
+# erasing the kernel stack, the full structure randomization), which need
+# GCC's plugin headers in the build image, possible later.
+# CONFIG_ARM64_BTI_KERNEL is not set
+# CONFIG_CFI_CLANG is not set
+# CONFIG_UBSAN_LOCAL_BOUNDS is not set
+# CONFIG_UNWIND_PATCH_PAC_INTO_SCS is not set
+# CONFIG_GCC_PLUGINS is not set
+# CONFIG_GCC_PLUGIN_LATENT_ENTROPY is not set
+# CONFIG_KSTACK_ERASE is not set
+# CONFIG_RANDSTRUCT_FULL is not set
+
+# KSPP's, which don't apply here: /dev/mem's limits (there is no /dev/mem),
+# core scheduling (no CPU of ours has SMT) and sysrq's default (no sysrq).
+# CONFIG_STRICT_DEVMEM is not set
+# CONFIG_IO_STRICT_DEVMEM is not set
+# CONFIG_SCHED_CORE is not set
+# CONFIG_MAGIC_SYSRQ_DEFAULT_ENABLE is not set

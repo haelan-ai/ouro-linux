@@ -1,0 +1,27 @@
+iommu/arm-smmu-v3: a DMA domain for the GB10's GPU
+
+NVIDIA's quirk for the DGX Spark's integrated GPU: its stream IDs get the
+SMMUv3's DMA domain type by default, which NVIDIA's GPU driver expects.
+
+From NVIDIA's kernel for the Spark, NVIDIA/NV-Kernels on GitHub, branch
+26.04_linux-nvidia-7.3-next, as one patch on 7.3.8; its commits:
+
+  5bde83424bff iommu/arm-smmu-v3: Set DGX Spark iGPU default domain type to DMA
+  d1d772db2273 iommu/arm-smmu-v3: Add two more DGX Spark iGPU IDs for existing iommu quirk
+  a1784ad6fd11 iommu/arm-smmu-v3: Use device ID range for DGX Spark iGPU iommu quirk
+
+diff --git a/drivers/iommu/arm/arm-smmu-v3/arm-smmu-v3.c b/drivers/iommu/arm/arm-smmu-v3/arm-smmu-v3.c
+index 68f1f6e8b..991e32ec7 100644
+--- a/drivers/iommu/arm/arm-smmu-v3/arm-smmu-v3.c
++++ b/drivers/iommu/arm/arm-smmu-v3/arm-smmu-v3.c
+@@ -4433,6 +4433,10 @@ static int arm_smmu_def_domain_type(struct device *dev)
+ 
+ 		if (IS_HISI_PTT_DEVICE(pdev))
+ 			return IOMMU_DOMAIN_IDENTITY;
++
++		if (pdev->vendor == PCI_VENDOR_ID_NVIDIA &&
++		    pdev->device >= 0x2E00 && pdev->device <= 0x2E3F)
++			return IOMMU_DOMAIN_DMA;
+ 	}
+ 
+ 	return 0;

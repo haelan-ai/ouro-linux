@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "examples"
+description = "The examples' own check: every config document in examples/ is one its owner accepts."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dev-dependencies]
+config = { path = "../src/state/config" }
+harness = { path = "../src/state/harness" }
+network = { path = "../src/systems/network" }
+time = { path = "../src/systems/time" }
+inference = { path = "../src/inference/service" }
+cluster = { package = "members", path = "../src/node/cluster/members" }
+hello = { path = "plugins/hello" }
+facts = { path = "plugins/facts" }

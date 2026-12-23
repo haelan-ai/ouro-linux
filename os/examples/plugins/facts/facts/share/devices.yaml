@@ -1,0 +1,20 @@
+# Facts about the machines in a lab, one document each, as an inventory
+# exports them. They ship inside the facts extension, so they are signed
+# and verified with the release that carries them.
+name: node-1
+address: 10.0.0.11
+rack: r12
+role: storage
+site: lab
+---
+name: node-2
+address: 10.0.0.12
+rack: r12
+role: inference
+site: lab
+---
+name: node-3
+address: 10.0.0.13
+rack: r14
+role: storage
+site: lab

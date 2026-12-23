@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "ouro-mcp"
+version = "0.1.0"
+description = "Read disclosed records over the Model Context Protocol"
+edition = "2024"
+rust-version = "1.92"
+license = "MPL-2.0"
+publish = false
+
+[features]
+default = ["node"]
+node = ["dep:host", "dep:store"]
+workload = []
+integration = ["node", "dep:protocol"]
+
+[dependencies]
+ouro = { path = "../lib" }
+host = { path = "../os/src/host/client", optional = true }
+store = { path = "../os/src/state/store", optional = true }
+protocol = { path = "../os/src/contract", optional = true }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.dev]
+debug = 0
+incremental = false

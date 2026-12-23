@@ -1,0 +1,7 @@
+description: "test program: binds a port its declaration doesn't name, which Landlock must refuse"
+path: /bin/fence
+user: 1111
+bind:
+  - tcp/80
+memory: 64MiB
+cpu: 0.5

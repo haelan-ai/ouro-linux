@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="pic" viewBox="0 0 680 430" width="680" height="430"
+     font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="15"
+     role="img" aria-labelledby="title desc">
+  <title id="title">How the Engine handles its own record</title>
+  <desc id="desc">The Engine receives two proposals under release authority. The Ring
+    checks each against the Foundation’s system schema. It returns an admitted change
+    for engine and a refusal for engine-draft, which lacks members. The Engine installs
+    only the admitted change, skips installation for the refusal, and journals both decisions.</desc>
+  <style>
+    .paper { fill:#fff }
+    .ink { fill:#111 }
+    .faint { fill:#686868; font-size:13px }
+    @media (prefers-color-scheme:dark) {
+      .paper { fill:#111 }
+      .ink { fill:#eee }
+      .faint { fill:#aaa }
+    }
+    .line { fill:none; stroke:#8c8c8c; stroke-width:1.2; marker-end:url(#arrow) }
+  </style>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 8" refX="10" refY="4" markerWidth="9" markerHeight="7" orient="auto">
+      <path fill="#8c8c8c" d="M0 0 L10 4 L0 8 Z"/>
+    </marker>
+  </defs>
+  <rect class="paper" width="680" height="430"/>
+
+  <g class="line">
+    <path d="M159 66 L325 106"/>
+    <path d="M521 66 L355 106"/>
+    <path d="M340 121 V172"/>
+    <path d="M139 184 H327"/>
+    <path d="M330 190 L228 243"/>
+    <path d="M350 190 L439 243"/>
+    <path d="M217 260 V314"/>
+    <path d="M450 260 V314"/>
+    <path d="M229 332 L326 369"/>
+    <path d="M438 332 L354 369"/>
+  </g>
+  <g class="ink">
+    <circle cx="149" cy="63" r="3.5"/>
+    <circle cx="531" cy="63" r="3.5"/>
+    <circle cx="340" cy="110" r="3.5"/>
+    <circle cx="126" cy="184" r="3.5"/>
+    <circle cx="340" cy="184" r="3.5"/>
+    <circle cx="217" cy="249" r="3.5"/>
+    <circle cx="450" cy="249" r="3.5"/>
+    <circle cx="217" cy="326" r="3.5"/>
+    <circle cx="450" cy="326" r="3.5"/>
+    <circle cx="340" cy="374" r="3.5"/>
+  </g>
+  <g class="ink">
+    <text x="149" y="24" text-anchor="middle">Store engine</text>
+    <text x="531" y="24" text-anchor="middle">Store engine-draft</text>
+    <text x="357" y="128">Engine submits each proposal</text>
+    <text x="126" y="141" text-anchor="middle">Foundation’s system schema</text>
+    <text x="357" y="170">Ring decides</text>
+    <text x="202" y="251" text-anchor="end">Admitted change</text>
+    <text x="466" y="251">Refusal</text>
+    <text x="202" y="330" text-anchor="end">Engine installs</text>
+    <text x="466" y="330">Engine skips the write</text>
+    <text x="340" y="402" text-anchor="middle">Engine journals both decisions</text>
+  </g>
+  <g class="faint">
+    <text x="149" y="45" text-anchor="middle">purpose + members</text>
+    <text x="531" y="45" text-anchor="middle">purpose only</text>
+    <text x="126" y="164" text-anchor="middle">requires purpose and members</text>
+    <text x="357" y="190">checks authority and schema</text>
+    <text x="202" y="273" text-anchor="end">both fields present</text>
+    <text x="466" y="273">InvalidRecord</text>
+    <text x="202" y="350" text-anchor="end">engine is stored</text>
+    <text x="466" y="350">engine-draft stays absent</text>
+  </g>
+</svg>

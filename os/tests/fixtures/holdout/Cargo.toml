@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "holdout"
+description = "Test program for init: asks PID 1 to shut down, then ignores SIGTERM, so init has to kill it."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "holdout"
+test = false
+bench = false
+
+[dependencies]
+syscall = { path = "../../../src/machine/linux/syscall" }
+store = { path = "../../../src/state/store" }

@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "grammar"
+description = "Grammar-constrained sampling: a config kind's schema as a JSON matcher, which says which of a model's tokens may come next, so what it writes is always a valid document."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+config = { path = "../../../state/config" }

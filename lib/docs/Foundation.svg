@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="pic" viewBox="0 0 680 430" width="680" height="430"
+     font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="15"
+     role="img" aria-labelledby="title desc">
+  <title id="title">The Foundation supplies schemas and vocabulary</title>
+  <desc id="desc">Schemas define the fields of a record. Vocabulary definitions give
+    terms meaning. In the system schema, purpose holds text and points to the definition
+    of fact, an observed attribute of a subject. Members holds links. The system schema
+    is itself checked against the schema for schemas, whose layout includes its own fields.
+    The vocabulary also includes the description rule: Each part describes itself.</desc>
+  <style>
+    .paper { fill:#fff }
+    .ink { fill:#111 }
+    .faint { fill:#686868; font-size:13px }
+    @media (prefers-color-scheme:dark) {
+      .paper { fill:#111 }
+      .ink { fill:#eee }
+      .faint { fill:#aaa }
+    }
+    .line { fill:none; stroke:#8c8c8c; stroke-width:1.2; marker-end:url(#arrow) }
+  </style>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 8" refX="10" refY="4" markerWidth="9" markerHeight="7" orient="auto">
+      <path fill="#8c8c8c" d="M0 0 L10 4 L0 8 Z"/>
+    </marker>
+  </defs>
+  <rect class="paper" width="680" height="430"/>
+
+  <g class="line">
+    <path d="M327 53 L187 90"/>
+    <path d="M353 53 L493 90"/>
+    <path d="M129 222 H404"/>
+    <path d="M24 193 V307"/>
+    <path d="M16 326 C1 344 6 372 22 371 C40 370 42 349 30 331"/>
+  </g>
+  <g class="ink">
+    <circle cx="340" cy="50" r="3.5"/>
+    <circle cx="175" cy="93" r="3.5"/>
+    <circle cx="505" cy="93" r="3.5"/>
+    <circle cx="116" cy="222" r="3.5"/>
+    <circle cx="415" cy="222" r="3.5"/>
+    <circle cx="24" cy="182" r="3.5"/>
+    <circle cx="24" cy="320" r="3.5"/>
+    <text x="340" y="31" text-anchor="middle">Foundation</text>
+    <text x="175" y="118" text-anchor="middle" font-weight="600">Schemas</text>
+    <text x="505" y="118" text-anchor="middle" font-weight="600">Vocabulary</text>
+    <text x="42" y="187">System schema</text>
+    <text x="42" y="227">purpose</text>
+    <text x="42" y="267">members</text>
+    <text x="432" y="227">fact</text>
+    <text x="42" y="325">Schema for schemas</text>
+    <text x="415" y="325">description</text>
+  </g>
+  <g class="faint">
+    <text x="175" y="141" text-anchor="middle">Which fields belong in a record?</text>
+    <text x="505" y="141" text-anchor="middle">What do the terms mean?</text>
+    <text x="42" y="246">holds text</text>
+    <text x="128" y="267">links to parts</text>
+    <text x="267" y="210" text-anchor="middle">takes its meaning from</text>
+    <text x="415" y="251">An observed attribute</text>
+    <text x="415" y="269">of a subject.</text>
+    <text x="42" y="293">checked against</text>
+    <text x="42" y="350">“fields” lists names and shapes.</text>
+    <text x="42" y="374">Its own list includes “fields”.</text>
+    <text x="524" y="325">· rule</text>
+    <text x="415" y="350">“Each part describes itself.”</text>
+    <text x="415" y="373">One of the Ring’s six rules.</text>
+  </g>
+</svg>

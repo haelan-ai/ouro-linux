@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "timeserver"
+description = "Test program: an SNTP server on 127.0.0.123 whose clock runs 30 seconds ahead of the machine's."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "timeserver"
+test = false
+bench = false
+
+[dependencies]
+ntp = { path = "../../../src/systems/network/ntp" }

@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "lookup"
+description = "Example plugin: one thing a node can be asked to do once, offered as an intent that a person applies and an agent can be given as a tool."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "lookup"
+test = false
+bench = false
+
+[dependencies]
+config = { path = "../../../src/state/config" }
+store = { path = "../../../src/state/store" }

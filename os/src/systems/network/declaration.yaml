@@ -1,0 +1,49 @@
+description: makes the node's links, addresses, routes, names and services match its network config, and publishes what the kernel has
+path: /bin/plugins/network
+user: 1006
+capability:
+  - NET_ADMIN
+  - NET_BIND_SERVICE
+  - NET_RAW
+  - SYS_ADMIN
+judge:
+  - network
+prerequisite:
+  - network.Prerequisite.v1.condition
+type:
+  - network.Link.v1.state
+  - network.Address.v1.state
+  - network.Route.v1.state
+  - network.Hostname.v1.state
+  - network.Resolver.v1.state
+  - network.Lease.v1.state
+  - network.Service.v1.state
+  - network.Lookup.v1.telemetry
+  - network.Offer.v1.check
+  - network.Offer.v1.result
+  - network.Reset.v1.action
+  - network.Reset.v1.result
+  - network.Resolve.v1.check
+  - network.Resolve.v1.result
+  - network.Connect.v1.check
+  - network.Connect.v1.result
+  - network.Path.v1.check
+  - network.Path.v1.result
+  - network.Solicit.v1.check
+  - network.Solicit.v1.result
+  - network.Fetch.v1.check
+  - network.Fetch.v1.result
+writable:
+  - /run/node/etc
+permission:
+  - r:config.Saved
+kernel:
+  - CONFIG_NET=y
+  - CONFIG_INET=y
+  - CONFIG_IP_MULTICAST=y
+  - CONFIG_SYSFS=y
+  - CONFIG_PROC_FS=y
+  - CONFIG_UNIX=y
+# The programs it connects to over a unix socket.
+reach:
+  - state

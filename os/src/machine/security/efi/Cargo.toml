@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "efi"
+description = "UEFI's boot variables, through trust: the boot entries of a node's slots, BootOrder and BootNext, which the boot plugin keeps and the installer sets for the first boot."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+store = { path = "../../../state/store" }

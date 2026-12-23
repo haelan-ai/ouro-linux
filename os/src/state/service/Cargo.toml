@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "state"
+description = "The core's state process: holds the record store and serves it on a Unix socket."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# It runs only on the machine; the store it serves is tested on the host.
+[[bin]]
+name = "state"
+test = false
+bench = false
+
+# Keep Linux signal handling in the platform package. The intake library
+# has no dependency on signals. The process still owns its declaration.
+[[bin]]
+name = "config"
+path = "../config/src/bin/config/main.rs"
+bench = false
+
+[dependencies]
+controller = { path = "../controller" }
+protocol = { path = "../../contract" }
+platform = { path = "../../machine" }
+yaml = { path = "../yaml" }
+pki = { path = "../../machine/security/pki" }
+plugin = { path = "../../machine/security/plugin" }
+attest = { path = "../../machine/security/attest" }
+tpm = { path = "../../machine/security/tpm" }
+journal = { path = "../journal" }
+store = { path = "../store" }
+config = { path = "../config" }
+# The words an install over a node is refused with, which ouro asks on.
+layout = { path = "../../machine/storage/layout" }
+
+[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
+syscall = { path = "../../machine/linux/syscall" }

@@ -1,0 +1,33 @@
+# The cluster's members, applied alike, signed, on every member. Each
+# key is that node's TPM attestation key, as ouro pins it on first
+# connect: read it from the trust badge or ~/.ouro/known_nodes.
+# These three keys are placeholders; put your nodes' own in their place.
+api:
+  namespace: cluster
+  kind: Member
+  version: v1
+  facet: configuration
+spec:
+  name: node-1
+  address: 10.0.0.11:50000
+  key: 04aa00000000000000000000000000000000000000000000000000000000000001aa00000000000000000000000000000000000000000000000000000000000001
+---
+api:
+  namespace: cluster
+  kind: Member
+  version: v1
+  facet: configuration
+spec:
+  name: node-2
+  address: 10.0.0.12:50000
+  key: 04bb00000000000000000000000000000000000000000000000000000000000002bb00000000000000000000000000000000000000000000000000000000000002
+---
+api:
+  namespace: cluster
+  kind: Member
+  version: v1
+  facet: configuration
+spec:
+  name: node-3
+  address: 10.0.0.13:50000
+  key: 04cc00000000000000000000000000000000000000000000000000000000000003cc00000000000000000000000000000000000000000000000000000000000003

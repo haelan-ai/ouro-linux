@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "recovery"
+description = "Test program: uses break-glass recovery the way the console does, with a wrong phrase, the right one, and the used one."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "recovery"
+test = false
+bench = false
+
+[dependencies]
+config = { path = "../../../src/state/config" }
+store = { path = "../../../src/state/store" }

@@ -1,0 +1,16 @@
+description: "test program for the controller runtime: a controller that writes an upper-cased output for each input"
+path: /bin/mirror
+user: 1102
+judge:
+  - fixture
+# The mirror keeps its output until the input is withdrawn.
+permission:
+  - r:fixture.Input
+cleanup:
+  - fixture.Input.v1
+type:
+  - fixture.Output.v1
+  - fixture.Secret.v1.state
+# The programs it connects to over a unix socket.
+reach:
+  - state

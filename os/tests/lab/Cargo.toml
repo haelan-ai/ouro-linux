@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "lab"
+description = "The test bench: QEMU machines with their firmware, TPM and disks, booted and watched, for xtask and any repository that tests a node."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# The node's store, reached over the API, to watch its records.
+store = { path = "../../src/state/store" }
+# The credentials the API is reached with.
+pki = { path = "../../src/machine/security/pki" }
+# Firmware variables: UEFI's names and lists as cli writes them, a
+# certificate's DER from its PEM, and SHA-256.
+host = { path = "../../src/host/client" }
+release = { path = "../../src/machine/security/release" }
+attest = { path = "../../src/machine/security/attest" }

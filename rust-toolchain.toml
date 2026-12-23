@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[toolchain]
+channel = "1.92.0"
+targets = ["aarch64-unknown-linux-musl", "aarch64-unknown-uefi"]
+profile = "minimal"
+components = ["clippy", "rustfmt", "rust-analyzer"]

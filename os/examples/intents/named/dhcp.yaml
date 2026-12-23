@@ -1,0 +1,21 @@
+# The network's whole config, back to the default: lo up, and eth0 up
+# with DHCP. An apply replaces the network namespace, so this undoes any
+# static addresses, routes and resolver. Config, so it is signed.
+api:
+  namespace: network
+  kind: Link
+  version: v1
+  facet: configuration
+spec:
+  name: lo
+  up: true
+---
+api:
+  namespace: network
+  kind: Link
+  version: v1
+  facet: configuration
+spec:
+  name: eth0
+  up: true
+  dhcp: true

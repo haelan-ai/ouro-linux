@@ -1,0 +1,7 @@
+# Power the node off, once. Needs the power permission.
+api:
+  namespace: node
+  kind: Shutdown
+  version: v1
+  facet: action
+spec:

@@ -1,0 +1,7 @@
+description: "example plugin: facts about machines from an outside system, such as an inventory, published as state that config and agents read"
+path: /extensions/facts/bin/facts
+judge:
+  - facts
+type:
+  - facts.Source.v1.state
+  - facts.Device.v1.state

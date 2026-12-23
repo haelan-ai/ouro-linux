@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "volumes"
+description = "Base-image plugin: encrypts the node's own partitions with LUKS2, the key sealed by the TPM, opens them each boot through dm-crypt, and publishes each as a storage.Volume.v1.state record; grows the models partition to the disk's end; and opens the extensions the boot image pins through dm-verity and mounts them."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "volumes"
+test = false
+bench = false
+
+[dependencies]
+config = { path = "../../../state/config" }
+controller = { path = "../../../state/controller" }
+gpt = { path = "../gpt" }
+platform = { path = "../../../machine", features = ["disk", "syscall", "tpm"] }
+store = { path = "../../../state/store" }
+
+# The kernel side builds only for the machine; the extensions' pins and
+# tables (the library) build anywhere, so their tests run on the host.
+[target.'cfg(target_os = "linux")'.dependencies]
+luks = { path = "../luks" }

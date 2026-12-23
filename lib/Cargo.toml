@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "ouro"
+version = "0.1.0"
+license = "MPL-2.0"
+repository = "https://github.com/haelan-ai/ouro-linux"
+edition = "2024"
+rust-version = "1.92"
+publish = false
+description = "Describe systems as records and govern their changes"
+
+[lints.rust]
+unsafe_code = "forbid"

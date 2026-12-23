@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "gpt"
+description = "A disk's GUID partition table: checking it, and growing its last partition to the disk's end, as when the disk is larger than the image written to it."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false

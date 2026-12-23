@@ -1,0 +1,28 @@
+description: the members of the node's cluster, each attested and appraised by every other
+path: /bin/plugins/cluster/members
+user: 1018
+group:
+  - api
+judge:
+  - cluster
+type:
+  - cluster.Member.v1.state
+  - cluster.Candidate.v1.state
+  - cluster.Self.v1.state
+  - cluster.Result.v1.state
+permission:
+  - r:node.Attestation
+  - r:network.Service
+  - r:storage.Volume
+  - x:trust.Evidence
+  - r:config.Envelope
+  - r:cluster.Result
+  - x:trust.Vouch
+kernel:
+  - CONFIG_INET=y
+  - CONFIG_UNIX=y
+# The programs it connects to over a unix socket.
+reach:
+  - state
+  - trust
+  - carrier

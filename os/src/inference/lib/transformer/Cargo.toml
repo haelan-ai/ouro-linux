@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "transformer"
+description = "CPU transformers with GGUF weights for text embeddings and token generation."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+gguf = { path = "../gguf" }
+
+[dev-dependencies]
+tokenizer = { path = "../tokenizer" }

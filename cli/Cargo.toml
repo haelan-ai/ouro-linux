@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "ouro-cli"
+description = "The node's command-line client."
+edition = "2024"
+version = "0.1.0"
+license = "MPL-2.0"
+publish = false
+
+[[bin]]
+name = "ouro"
+path = "src/main.rs"
+
+[dependencies]
+# The host library carries identity, review, signing and outcome tracking.
+host = { path = "../os/src/host/client" }
+
+# Wire types, documents and the terminal views also used on the node.
+protocol = { path = "../os/src/contract" }
+config = { path = "../os/src/state/config" }
+envelope = { path = "../os/src/state/envelope" }
+store = { path = "../os/src/state/store" }
+platform = { path = "../os/src/machine", features = ["attest", "journal", "pki", "release", "screen"] }
+wizard = { path = "../os/src/machine/terminal/wizard" }
+view = { path = "../os/src/machine/terminal/view" }
+
+# Argument parsing and completion belong to the terminal alone.
+clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "env"] }
+clap_complete = { version = "4.6", default-features = false, features = ["unstable-dynamic"] }
+
+[dev-dependencies]
+store = { path = "../os/src/state/store", features = ["fixtures"] }
+harness = { path = "../os/src/state/harness" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+codegen-units = 1
+lto = true
+strip = true

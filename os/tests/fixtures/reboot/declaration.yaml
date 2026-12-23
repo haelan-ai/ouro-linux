@@ -1,0 +1,10 @@
+description: "test program for the second boot: checks the config saved on the first came back, then shuts the machine down"
+path: /bin/reboot
+user: 1107
+type:
+  - fixture.Input.v1
+permission:
+  - r
+# The programs it connects to over a unix socket.
+reach:
+  - state

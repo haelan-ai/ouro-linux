@@ -1,0 +1,24 @@
+description: "the API server: the store's gRPC services on a TCP port over mutual TLS, passing only what the API allows"
+path: /bin/plugins/api
+user: 1001
+type:
+  - api.Install.v1.state
+  - api.Grant.v1.state
+permission:
+  - r:cluster.Member
+  - r:config.Saved
+  - r:storage
+  - r:trust.Revocation
+  - r:inference.File
+  - r:boot.File
+wait:
+  # It serves its keys only once the disks are open (src/keys.rs:51).
+  - storage/opened
+kernel:
+  - CONFIG_INET=y
+  - CONFIG_UNIX=y
+# The programs it connects to over a unix socket.
+reach:
+  - state
+  - inference
+  - boot

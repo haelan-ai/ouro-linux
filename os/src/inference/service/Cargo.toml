@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "inference"
+description = "Base-image plugin: loads the models config names from the models partition, checks each against its SHA-256, and publishes each as an inference.Model.v1.state record."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "inference"
+test = false
+bench = false
+
+[dependencies]
+controllers = { path = "../../systems", features = ["fetch", "verity"] }
+platform = { path = "../../machine", features = ["chunks", "pki", "plugin", "syscall"] }
+config = { path = "../../state/config" }
+controller = { path = "../../state/controller" }
+gguf = { path = "../lib/gguf" }
+models = { path = "../lib/models" }
+# The dm-verity tree of a file checked whole, its SHA-256s in plain Rust,
+# side by side on every core: trust hashes the file once, whole.
+protocol = { path = "../../contract" }
+offload = { path = "../lib/offload" }
+store = { path = "../../state/store" }
+# HTTPS for fetching models: the GET the network's fetch check shares.
+tokenizer = { path = "../lib/tokenizer" }
+transformer = { path = "../lib/transformer" }
+
+[dev-dependencies]
+harness = { path = "../../state/harness" }
+
+# Hashing goes through the kernel, so it builds only for the machine; the
+# config side (the library) builds anywhere, so its tests run on the host.
+[target.'cfg(target_os = "linux")'.dependencies]

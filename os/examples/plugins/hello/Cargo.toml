@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "hello"
+description = "Example plugin: the smallest whole plugin, which owns a namespace with one config kind and publishes its state."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "hello"
+test = false
+bench = false
+
+[dependencies]
+config = { path = "../../../src/state/config" }
+controller = { path = "../../../src/state/controller" }
+store = { path = "../../../src/state/store" }
+
+[dev-dependencies]
+harness = { path = "../../../src/state/harness" }

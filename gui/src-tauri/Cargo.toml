@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "gui"
+version = "0.1.0"
+description = "The node's graphical client."
+edition = "2024"
+license = "MPL-2.0"
+publish = false
+
+# The app is its own workspace, as each project here is.
+[workspace]
+
+[lib]
+# The `_lib` suffix keeps the library's name apart from the binary's, which
+# Cargo needs on Windows (rust-lang/cargo#8519).
+name = "gui_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+# The binary is what macOS names the running app in the menu bar and the
+# Dock, `tauri dev` included: Ouro, like the bundle (productName).
+[[bin]]
+name = "Ouro"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# A one-shot channel, to wait on a call to a node made on a thread of its own.
+tokio = { version = "1", default-features = false, features = ["sync"] }
+# The desktop and terminal share node selection, review and trust decisions.
+# The desktop never needs to build the terminal to use these operations.
+host = { path = "../../os/src/host/client" }
+# The store's client and records, as the CLI reads them.
+store = { path = "../../os/src/state/store" }
+# Config documents and schemas as the node's owners read them: an edit is
+# checked and turned into one apply the way the CLI does it.
+config = { path = "../../os/src/state/config" }
+# The signer's credentials, to sign an apply with.
+pki = { path = "../../os/src/machine/security/pki" }
+# The operator's client library: its own checks of a fix it proposed, before
+# one is shown and before it's signed, exactly as `ouro operator agent apply`
+# makes them; declining a fix, stopping and answering an investigation, and
+# grading a drill's answer.
+operator-commands = { path = "../../../ouro-linux-extension-operator/client" }
+# The console's library: how a schema's marks show a record, so the app
+# shows a node's page as the console does.
+view = { path = "../../os/src/machine/terminal/view" }
+
+# Dictation on a Mac: macOS's own speech recognizer, on the device only.
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSLocale", "NSSet", "NSString", "NSEnumerator", "NSArray", "NSObject", "NSOperation"] }
+objc2-speech = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-avf-audio", "SFSpeechRecognizer", "SFSpeechRecognitionRequest", "SFSpeechRecognitionResult", "SFSpeechRecognitionTask", "SFTranscription"] }
+objc2-avf-audio = { version = "0.3", default-features = false, features = ["std", "AVAudioBuffer", "AVAudioFormat", "AVAudioTypes"] }
+
+# Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true

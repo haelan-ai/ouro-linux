@@ -1,0 +1,31 @@
+nvgpu: keep the remove callback out of .exit.text
+
+A device can be unbound at any time, not only when the module unloads,
+so its remove callback must stay; modpost refuses the reference.
+
+--- a/drivers/gpu/nvgpu/os/linux/module.c
++++ b/drivers/gpu/nvgpu/os/linux/module.c
+@@ -2305,12 +2305,12 @@
+ }
+ 
+ #if defined(NV_PLATFORM_DRIVER_STRUCT_REMOVE_RETURNS_VOID) /* Linux v6.11 */
+-static inline void __exit gk20a_remove_wrapper(struct platform_device *pdev)
++static void gk20a_remove_wrapper(struct platform_device *pdev)
+ {
+ 	gk20a_remove(pdev);
+ }
+ #else
+-static inline int __exit gk20a_remove_wrapper(struct platform_device *pdev)
++static int gk20a_remove_wrapper(struct platform_device *pdev)
+ {
+ 	return gk20a_remove(pdev);
+ }
+@@ -2318,7 +2318,7 @@
+ 
+ static struct platform_driver gk20a_driver = {
+ 	.probe = gk20a_probe,
+-	.remove = __exit_p(gk20a_remove_wrapper),
++	.remove = gk20a_remove_wrapper,
+ 	.shutdown = gk20a_pm_shutdown,
+ 	.driver = {
+ 		.owner = THIS_MODULE,

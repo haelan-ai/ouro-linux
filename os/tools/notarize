@@ -1,0 +1,44 @@
+#!/bin/sh
+# SPDX-License-Identifier: MPL-2.0
+
+# notarize FILE IDENTITY PROFILE: signs a Mac program with a Developer ID
+# and has Apple check it, so macOS runs the copy someone downloads. FILE is
+# a program, or the disk image of an app that is signed already. PROFILE is
+# the sign-in notarytool keeps in the keychain.
+set -eu
+file=$1 identity=$2 profile=$3
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+upload=$file
+case $file in
+*.dmg) ;;
+*)
+	codesign --force --options runtime --timestamp --sign "$identity" "$file"
+	upload=$work/program.zip
+	ditto -c -k "$file" "$upload"
+	;;
+esac
+
+# Apple's decision is in the answer: notarytool ends the same way for a no.
+echo "Apple is checking $(basename "$file")"
+xcrun notarytool submit "$upload" --keychain-profile "$profile" --wait --output-format json >"$work/answer" || true
+if [ "$(plutil -extract status raw -o - "$work/answer" 2>/dev/null)" != Accepted ]; then
+	cat "$work/answer"
+	id=$(plutil -extract id raw -o - "$work/answer" 2>/dev/null) && xcrun notarytool log "$id" --keychain-profile "$profile" || true
+	echo "Apple didn't accept $file" >&2
+	exit 1
+fi
+
+# A disk image carries Apple's ticket, which takes a moment to be there. A
+# bare program can't: macOS asks Apple when it first runs.
+case $file in
+*.dmg)
+	tries=20
+	until xcrun stapler staple "$file"; do
+		tries=$((tries - 1))
+		[ "$tries" -gt 0 ] || exit 1
+		sleep 15
+	done
+	;;
+esac

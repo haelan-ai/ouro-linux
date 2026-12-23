@@ -1,0 +1,17 @@
+# GPU qualification only. Leave the current agent and its model in place.
+# Mistral 5 Ecosystem Open-Weight License
+# https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview
+# Text GGUF by grokked-it, 55,182,846,784 bytes.
+# One seat matches the offline comparison's 8,192-token window.
+api:
+  namespace: inference
+  kind: Model
+  version: v1
+  facet: configuration
+spec:
+  name: mistral-5-nano-preview
+  sha256: 6398189eea830e886267e26ca5728694b02c4c1bbf144b34b8fd966fd4eea093
+  url: https://huggingface.co/grokked-it/Mistral-5-Nano-95B-A7B-Preview-GGUF/resolve/94f328c8201d0456962e33a499842b029eb0c42d/Mistral-5-Nano-95B-A7B-MXFP4-Q8_0.gguf
+  placement: gpu
+  context: 8192
+  conversations: 1

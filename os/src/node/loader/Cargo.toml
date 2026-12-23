@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "loader"
+description = "Base-image plugin: the one program that holds CAP_BPF. It loads each plugin's declared eBPF probes, attaches them only where its declaration says, and reads and writes their maps for that plugin alone."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "loader"
+bench = false
+
+[dependencies]
+plugin = { path = "../../machine/security/plugin" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+aya = "0.14"
+syscall = { path = "../../machine/linux/syscall" }

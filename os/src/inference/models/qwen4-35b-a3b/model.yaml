@@ -1,0 +1,19 @@
+# Qwen4 35B A3B, a mixture of experts of Qwen's, quantized to Q8_0 as
+# GGUF by Unsloth, in two parts:
+# https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF at commit
+# 3260a77d6f04ad2a5b227b1915b6a1d148140fad, 59993231392 bytes: for a
+# node with the memory and a GPU, such as the DGX Spark, not the Jetson.
+# License: Apache 2.0, https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/LICENSE
+api:
+  namespace: inference
+  kind: Model
+  version: v1
+  facet: configuration
+spec:
+  name: qwen4-35b-a3b
+  parts:
+    - sha256: 6c05843b3969dfe5cddd363859390cbd3c945442feee71928c03a15ac539ba04
+      url: https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf
+    - sha256: 537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e
+      url: https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf
+  placement: gpu

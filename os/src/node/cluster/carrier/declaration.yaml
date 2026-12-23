@@ -1,0 +1,20 @@
+description: "the node's one way out to its cluster's members: a socket for each that carries the store's calls to it as this node"
+path: /bin/plugins/cluster/carrier
+user: 1023
+group:
+  - api
+permission:
+  - r:cluster.Member
+  - r:storage.Volume
+  - r:cluster.Self
+  - r:config.Envelope
+  - r:config.Header
+  - r:config.Content
+  - x:config.Envelope
+kernel:
+  - CONFIG_INET=y
+  - CONFIG_UNIX=y
+# The programs it connects to over a unix socket.
+reach:
+  - state
+  - carrier
