@@ -288,7 +288,7 @@ export default function App() {
           {node && keep("overview", <Overview key={node} node={node} name={short(node)} onOpen={go} />)}
           {node && keep("trust", <Trust key={node} node={node} verified={verified} onVerify={attest} />)}
           {node && keep("records", <Records key={node} node={node} open={screen === "records" ? selected : undefined} />)}
-          {node && keep("measurements", <Measurements key={node} node={node} />)}
+          {node && keep("measurements", <Measurements key={node} node={node} onOpen={go} />)}
           {node && keep("config", <Config key={node} node={node} open={screen === "config" ? selected : undefined} />)}
           {node && keep("history", <History key={node} node={node} open={screen === "history" ? selected : undefined} />)}
           {node && [...new Set([...seen, screen])].map((id) => {

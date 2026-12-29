@@ -431,6 +431,7 @@ button.info:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px;
 .graph .join .spine { border-left-width: 1px; }
 /* Measurements: a graph a field from the node's series, a line a record, held level between points. */
 .measures-of { flex: 1; min-width: 0; padding: 18px 20px; display: flex; flex-direction: column; gap: 14px; }
+.measures-of .unset { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; }
 .measures-of .legend { display: flex; flex-wrap: wrap; gap: 6px 14px; font: 12px var(--mono); color: var(--dim); }
 .measures-of .legend > span { display: inline-flex; align-items: center; gap: 6px; }
 .measures-of i { display: inline-block; flex: none; width: 10px; height: 2px; border-radius: 1px; }

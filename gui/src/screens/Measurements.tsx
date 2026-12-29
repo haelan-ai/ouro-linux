@@ -4,16 +4,16 @@
 // node keeps it (the type's address plus `.series`). This app records
 // nothing: it draws what the API returns. Nothing about any one type is
 // known here.
-import { useLayoutEffect, useRef, useState, type MouseEvent } from "react";
-import { records as listRecords, schemas as listSchemas, series as listSeries, types as listTypes, type Described, type Field as FieldShape, type RecordInfo, type TypeInfo as Held, type Written } from "../api";
+import { Fragment, useLayoutEffect, useRef, useState, type MouseEvent } from "react";
+import { records as listRecords, schemas as listSchemas, series as listSeries, types as listTypes, type Described, type Field as FieldShape, type RecordInfo, type Target, type TypeInfo as Held, type Written } from "../api";
 import { useChanged } from "../Changes";
-import { ago, value } from "../fields";
+import { ago, plural, value } from "../fields";
 import { FieldInfo, TypeInfo } from "../Info";
 import { Section } from "../Section";
 import { EVERY, useRead } from "../read";
 
 /** A type the node holds records of, and the fields its schema marks a measurement that hold a number. */
-interface Measured { namespace: string; type: string; short: string; fields: FieldShape[] }
+interface Measured { point: Target; namespace: string; type: string; short: string; fields: FieldShape[] }
 
 /** Every type with records whose schema marks a number a measurement: a reading that moves on its own while the
  *  node is healthy. The schemas say which fields, and their units. */
@@ -22,7 +22,7 @@ function measured(schemas: Described[], held: Held[]): Measured[] {
   return schemas.flatMap((d) => {
     const t = holding.get(d.type);
     const fields = d.fields.filter((f) => f.value === "measurement" && f.shape === "integer");
-    return t && fields.length > 0 ? [{ namespace: d.namespace, type: d.type, short: t.short, fields }] : [];
+    return t && fields.length > 0 ? [{ point: t.point, namespace: d.namespace, type: d.type, short: t.short, fields }] : [];
   });
 }
 
@@ -146,15 +146,35 @@ function Graph({ field, unit, lines, from, now }: {
   );
 }
 
-/** What one read of a type gave: its records, each drawn one's series, and when it was read. */
+/** What one read of a type gave: its records, those with a measurement set first, the first of them's series, and
+ *  when it was read. */
 interface Read { records: RecordInfo[]; series: Map<string, Map<string, Points>>; now: number }
 
+/** Opens a type's records on their own screen. */
+type OpenRecords = (to: "records", open: { id: string; point: Target }) => void;
+
+/** Why a type has nothing to draw: which measurements its records leave unset, and the way to those records. */
+function Unset({ of, records, onOpen }: { of: Measured; records: number; onOpen: OpenRecords }) {
+  if (records === 0) return <span className="empty">No records.</span>;
+  return (
+    <div className="empty unset">
+      <span>
+        {records === 1 ? "The one record has no" : `None of the ${plural(records, "record")} has a`} value for{" "}
+        {of.fields.map((f, i) => <Fragment key={f.name}>{i > 0 && " or "}<span className="mono">{f.name}</span><FieldInfo type={of.type} field={f.name} /></Fragment>)}
+      </span>
+      <button type="button" className="btn small" onClick={() => onOpen("records", { id: of.type, point: of.point })}>View records</button>
+    </div>
+  );
+}
+
 /** One type: a graph a field from the node's series, a line a record, and the values now in a table. A field no
- *  record holds is left out. */
-function Type({ node, of }: { node: string; of: Measured }) {
+ *  record holds is left out; where that is every field, the card names them. */
+function Type({ node, of, onOpen }: { node: string; of: Measured; onOpen: OpenRecords }) {
   const [read, failed] = useRead<Read>(
     async () => {
-      const records = await listRecords(node, of.namespace, of.type);
+      const all = await listRecords(node, of.namespace, of.type);
+      const holds = (r: RecordInfo) => of.fields.some((f) => value(r, f.name) !== undefined);
+      const records = [...all.filter(holds), ...all.filter((r) => !holds(r))];
       const kept = await Promise.all(records.slice(0, LINES).map((r) => listSeries(node, of.namespace, of.type, r.id).then((v) => [r.id, points(v)] as const, () => [r.id, new Map<string, Points>()] as const)));
       return { records, series: new Map(kept), now: Date.now() / 1000 };
     },
@@ -163,20 +183,22 @@ function Type({ node, of }: { node: string; of: Measured }) {
   );
   const records = read?.records ?? null;
   const fields = of.fields.filter((f) => records?.some((r) => value(r, f.name) !== undefined));
-  const drawn = (records ?? []).slice(0, LINES);
+  // A record with nothing set, now or in the node's window, has no line to draw.
+  const drawn = (records ?? []).slice(0, LINES).filter((r) => fields.some((f) =>
+    value(r, f.name) !== undefined || read?.series.get(r.id)?.get(f.name)?.length));
   const name = (r: RecordInfo) => r.named ?? of.short;
   return (
     <Section className="pane measures-of" from={listRecords(node, of.namespace, of.type)}>
       <span className="lbl">{of.short}<TypeInfo type={of.type} /></span>
       {failed && <p className="error">{failed}</p>}
       {!failed && records === null && <span className="count">asking…</span>}
-      {records && fields.length === 0 && <span className="empty">No record holds these fields.</span>}
+      {records && fields.length === 0 && <Unset of={of} records={records.length} onOpen={onOpen} />}
       {read && fields.length > 0 && (
         <>
-          {drawn.length > 1 && (
+          {read.records.length > 1 && (
             <div className="legend">
               {drawn.map((r, i) => <span key={r.id}><i style={{ background: COLORS[i] }} />{name(r)}</span>)}
-              {read.records.length > LINES && <span className="count">{LINES} of {read.records.length} records drawn; the rest are in the table</span>}
+              {read.records.length > drawn.length && <span className="count">{drawn.length} of {read.records.length} records drawn; the rest are in the table</span>}
             </div>
           )}
           <div className="fields">
@@ -225,7 +247,7 @@ function Type({ node, of }: { node: string; of: Measured }) {
 }
 
 /** Every type with measurements in a list by namespace; the one picked, as the node holds it now. */
-export function Measurements({ node }: { node: string }) {
+export function Measurements({ node, onOpen }: { node: string; onOpen: OpenRecords }) {
   const [measures, failed] = useRead(
     () => Promise.all([listSchemas(node), listTypes(node)]).then(([schemas, held]) => measured(schemas, held)),
     useChanged((t) => t.endsWith(".schema"), EVERY),
@@ -258,7 +280,7 @@ export function Measurements({ node }: { node: string }) {
               </div>
             ))}
           </Section>
-          {open && <Type key={open.type} node={node} of={open} />}
+          {open && <Type key={open.type} node={node} of={open} onOpen={onOpen} />}
         </div>
       )}
     </>
