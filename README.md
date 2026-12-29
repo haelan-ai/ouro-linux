@@ -1,8 +1,54 @@
 # Ouro Linux
 
-Ouro Linux is a Linux distribution built around records. Ask a machine to set its clock and you can see what was asked, who allowed it and what the clock did next.
+Ouro Linux is a Linux distribution that, with its operator, continuously watches itself, investigates its own failures and proposes fixes. The operator is an agent whose model runs on the machine. Nothing changes until you sign it.
 
-[Start with one machine and one setting](os/Start.md). You can follow the whole example before you build anything.
+```text
+      ┌──► observe ──► investigate ──► propose ──┐
+      │                                          │
+      └─────── verify ◄── apply ◄── you sign ◄───┘
+```
+
+- **Observe.** Every program reports what it sees as it works. Probes in the kernel add telemetry, sampled every second: network traffic, memory pressure, disk activity, crashes and the system calls a program was refused.
+- **Investigate.** When something the machine depends on fails, or keeps failing and recovering, the operator looks for the cause. It compares the machine with the last time it was known to work.
+- **Propose.** You get an edit to review, with the evidence behind it. It can also propose a reflex, a response that you sign once and the machine repeats whenever the same conditions return.
+- **Verify.** After you sign, the operator keeps watching. If the failure returns, it investigates again, with the earlier attempt as evidence.
+
+Everything in this loop is a record: what was observed, what was asked, who allowed it and what happened next. The operator reads those records to find a cause, and you can read the same ones to check its answer.
+
+An agent also needs a machine you can trust it on. Ouro Linux keeps the Linux kernel and [replaces everything above it](#a-new-user-space).
+
+[Install Ouro Linux](#install), then [add the operator](#add-the-operator), a separate, proprietary product that needs an NVIDIA DGX Spark. Ouro Linux is open source and works without it. To see how records work before you build anything, [start with one machine and one setting](os/Start.md).
+
+## A new user space
+
+On most Linux systems, the user space is thousands of files from many projects: a shell, a service manager, a package manager, an SSH server and the libraries they share. Ouro Linux has none of these. The system image for a Spark holds about twenty programs, all written in Rust for this system, with no shared libraries. This is most of the list:
+
+```text
+/init                      starts and confines every other program
+/bin/state                 keeps the records and decides who may change them
+/bin/plugins/api           answers you, over the network
+/bin/plugins/trust         the only program that uses the TPM
+/bin/plugins/network       links, addresses, routes and names
+/bin/plugins/time          the clock
+/bin/plugins/storage/...   disks and encrypted volumes
+/bin/plugins/inference     runs models
+```
+
+There is no shell to log in to. You manage the machine through its API, with a certificate that says what you may read and change.
+
+| If someone | What stands in the way |
+| --- | --- |
+| takes over a program | Only init runs as root. Every other program has its own user and only the privileges [its declaration](os/src/systems/time/declaration.yaml) names. |
+| leaves a program on the disk | The kernel runs only programs from the signed image and its verified extensions. |
+| changes the settings | A change needs a certificate that permits it, and settings need a signature from a key your organization trusts. |
+| steals the disk | The machine's settings and keys are encrypted, and its TPM releases the disk keys only to that machine in the boot state it was installed in. |
+| swaps the system image | With Secure Boot on, the firmware refuses an image your organization didn't sign. The TPM measures what started, and `ouro` checks that against the signed release. |
+
+The operator lives under the same rules. It is one more confined program, and it can propose a change but can't sign one.
+
+These protections have limits. Every program still shares one Linux kernel. A few programs need broad privileges to do their work, such as mounting disks. To use an NVIDIA GPU, the machine adds an extension that carries NVIDIA's own libraries and the GNU libraries they need, apart from the system image. Secure Boot has to be turned on in the machine's firmware before you install, because the disk keys are tied to its state.
+
+[From boot to a decision](os/docs/01-architecture.md) follows the machine from its first program, and [init](os/src/boot/init/README.md) explains how it decides what may run.
 
 ## Install
 
@@ -36,13 +82,15 @@ You need a Mac with Apple silicon, a USB stick, a network cable, and either an N
    ouro media write spark
    ```
 
-5. Start the machine from the stick. Its console, on the Spark's screen or the Jetson's serial port, shows its address and a code. Run this on your Mac with that address, check that it shows the same code, then pick the disk to erase and install on.
+5. Turn on Secure Boot with your organization's keys, which are on the stick. The stick's `README.txt` gives the order to follow and, for the Spark, each firmware menu to open. Do this before you install: the disk keys are tied to Secure Boot's state, so turning it on later means installing again.
+
+6. Start the machine from the stick. Its console, on the Spark's screen or the Jetson's serial port, shows its address and a code. Run this on your Mac with that address, check that it shows the same code, then pick the disk to erase and install on.
 
    ```sh
    ouro node install --node 192.168.1.20 spark
    ```
 
-6. The machine restarts from its own disk. When its console shows `ready`, add it, which also checks what it is running. `ouro console` then opens that console on your Mac.
+7. The machine restarts from its own disk. When its console shows `ready`, add it, which also checks what it is running. `ouro console` then opens that console on your Mac.
 
    ```sh
    ouro node add 192.168.1.20:50000
@@ -53,7 +101,7 @@ The [desktop app](https://downloads.haelan.inc/ouro-linux/ouro-gui-darwin-v0.1.0
 
 ### Add the operator
 
-The operator is an agent that runs on the machine itself. When something stops working, it investigates and proposes a fix, and nothing changes until you sign it. It needs a Spark: its model is a 60 GB download that the machine makes for itself.
+The operator needs a Spark: its model is a 60 GB download that the machine makes for itself.
 
 1. Get its command, which runs as `ouro operator`.
 
