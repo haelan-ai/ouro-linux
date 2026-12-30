@@ -45,7 +45,6 @@ pub fn run() {
         .manage(operator::Reviews::default())
         .invoke_handler(tauri::generate_handler![
             read::nodes,
-            read::locked,
             read::conditions,
             read::types,
             read::records,

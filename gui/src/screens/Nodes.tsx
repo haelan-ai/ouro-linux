@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { useEffect, useState } from "react";
-import { CLI, conditions as listConditions, nodes as listNodes, sealed as listSealed, unlock, type Condition, type NodeInfo, type Sealed } from "../api";
+import { CLI, conditions as listConditions, nodes as listNodes, unlock, type Condition, type NodeInfo, type Sealed } from "../api";
 import { Chip } from "../Chip";
 import { useChanged } from "../Changes";
 import { Cmd, Section } from "../Section";
@@ -74,13 +74,7 @@ function Unlock({ organization, onOpen }: { organization: Sealed; onOpen: () => 
 }
 
 /** Every node one organization in ~/.ouro has filed. */
-export function Nodes({ organization, nodes, locked, onRefresh }: { organization: string; nodes: NodeInfo[]; locked: string | null; onRefresh: () => void }) {
-  const [sealed, setSealed] = useState<Sealed[]>([]);
-  useEffect(() => {
-    if (locked) listSealed().then(setSealed).catch(() => setSealed([]));
-    else setSealed([]);
-  }, [locked]);
-
+export function Nodes({ organization, nodes, locked, onRefresh }: { organization: string; nodes: NodeInfo[]; locked?: Sealed; onRefresh: () => void }) {
   return (
     <>
       <div className="screen-head" style={{ display: "flex", alignItems: "flex-end", gap: 16 }}>
@@ -94,11 +88,10 @@ export function Nodes({ organization, nodes, locked, onRefresh }: { organization
         <div className="card notice">
           <p><strong>Locked</strong></p>
           <Cmd of={unlock(organization, "")} />
-          {sealed.filter((o) => o.name === organization).map((o) => <Unlock key={o.name} organization={o} onOpen={onRefresh} />)}
-          {sealed.length === 0 && locked.split("\n").filter((line) => line.includes(organization)).map((line) => <p key={line} className="count">{line}</p>)}
+          <Unlock organization={locked} onOpen={onRefresh} />
         </div>
       )}
-      {nodes.length === 0
+      {nodes.length === 0 && !locked
         ? <p className="empty">No nodes are filed yet. Add one with <span className="mono">{CLI} node add ADDRESS</span>.</p>
         : <div className="grid">{nodes.map((n) => <NodeCard key={n.name} node={n} />)}</div>}
     </>

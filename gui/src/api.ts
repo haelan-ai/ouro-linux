@@ -138,7 +138,6 @@ export interface RecordInfo {
 }
 
 export const nodes = () => call<NodeInfo[]>(["node", "list"], undefined, "nodes");
-export const locked = () => invoke<string | null>("locked");
 /** Every condition the node holds. `ouro` prints them only inside the console. */
 export const conditions = (node: string) => call<Condition[]>(["console"], node, "conditions", { node });
 export const types = (node: string) => call<TypeInfo[]>(["get"], node, "types", { node });

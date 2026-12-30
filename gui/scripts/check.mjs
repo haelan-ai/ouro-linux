@@ -64,4 +64,5 @@ if (broken > 0) {
 }
 await import("./investigations.mjs");
 await import("./tabs.mjs");
+await import("./unlock.mjs");
 console.log("ok");

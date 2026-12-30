@@ -4,7 +4,7 @@ import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 import "./App.css";
 import { ChangesOf, useLiveness } from "./Changes";
 import { How, LiveOf, type Line } from "./live";
-import { locked as lockedNote, nodes as listNodes, verify, type Check, type NodeInfo } from "./api";
+import { nodes as listNodes, sealed as listSealed, verify, type Check, type NodeInfo, type Sealed } from "./api";
 import { Agents, AgentsOf } from "./screens/Agents";
 import { OperatorDock } from "./OperatorDock";
 import { Config } from "./screens/Config";
@@ -68,6 +68,24 @@ export interface Verified {
   asking: boolean;
 }
 
+/** Every organization to choose from. A locked one hides its nodes, so it is listed by its own name. */
+export const organizationsOf = (nodes: NodeInfo[], sealed: Sealed[]) =>
+  [...new Set([...nodes.map((n) => n.organization), ...sealed.map((s) => s.name)])];
+
+/** The organization in view, and its node in view: none while it's locked. */
+interface View {
+  organization: string;
+  node: string;
+}
+
+/** What was in view, where it's still there, or else the first there is. */
+export const inView = (nodes: NodeInfo[], sealed: Sealed[], kept: View): View => {
+  const all = organizationsOf(nodes, sealed);
+  const organization = all.includes(kept.organization) ? kept.organization : all[0] ?? "";
+  const members = nodes.filter((n) => n.organization === organization);
+  return { organization, node: members.some((n) => n.name === kept.node) ? kept.node : members[0]?.name ?? "" };
+};
+
 export default function App() {
   // The places visited, as a browser keeps them: Back and Forward move along them.
   // A node opens on its overview; with none filed, on Nodes.
@@ -101,7 +119,12 @@ export default function App() {
     return () => { window.removeEventListener("keydown", keys); window.removeEventListener("mouseup", buttons); };
   }, []);
   const [nodes, setNodes] = useState<NodeInfo[]>([]);
-  const [node, setNode] = useState<string>("");
+  const [sealed, setSealed] = useState<Sealed[]>([]);
+  // One organization in view at a time: its nodes, its keys; never two blended.
+  const [{ organization, node }, setView] = useState<View>({ organization: "", node: "" });
+  const organizations = organizationsOf(nodes, sealed);
+  const locked = sealed.find((s) => s.name === organization);
+  const members = nodes.filter((n) => n.organization === organization);
   // Back and Forward may revisit a screen from another node. Show that
   // screen here without transferring the previous node's addresses.
   const selected = place.node === node ? place.open : undefined;
@@ -134,21 +157,17 @@ export default function App() {
   const [offer, setOffer] = useState(() => localStorage.getItem("practice.offered") !== "yes");
   const offered = () => { localStorage.setItem("practice.offered", "yes"); setOffer(false); };
   const leave = (to: EventTarget | null) => { if (!(to instanceof Node && sidebar.current?.contains(to))) setPeek(false); };
-  // One organization in view at a time: its nodes, its keys; never two blended.
-  const [organization, setOrganization] = useState<string>("");
   const [failed, setFailed] = useState<string | null>(null);
-  const [locked, setLocked] = useState<string | null>(null);
   const [verified, setVerified] = useState<Verified>({ checks: null, failure: null, asking: false });
 
   // Reads the home again: the nodes filed, and which organizations are locked.
   const refresh = () => {
     setFailed(null);
-    lockedNote().then(setLocked).catch(() => setLocked(null));
-    listNodes()
-      .then((found) => {
+    Promise.all([listNodes(), listSealed()])
+      .then(([found, shut]) => {
         setNodes(found);
-        setOrganization((kept) => (found.some((n) => n.organization === kept) ? kept : found[0]?.organization ?? ""));
-        setNode((kept) => (found.some((n) => n.name === kept) ? kept : found[0]?.name ?? ""));
+        setSealed(shut);
+        setView((kept) => inView(found, shut, kept));
         if (found.length === 0) setTrail({ places: [{ screen: "nodes" }], at: 0 });
       })
       .catch((err) => setFailed(String(err)));
@@ -156,14 +175,11 @@ export default function App() {
 
   useEffect(refresh, []);
 
-  const organizations = [...new Set(nodes.map((n) => n.organization))];
-  const members = nodes.filter((n) => n.organization === organization);
-  const sealedHere = locked !== null && locked.includes(organization);
   // A node's name within its organization: `haelan/conception` is `conception`.
   const short = (name: string) => name.slice(name.indexOf("/") + 1);
   const pickOrganization = (o: string) => {
-    setOrganization(o);
-    setNode(nodes.find((n) => n.organization === o)?.name ?? "");
+    setView(inView(nodes, sealed, { organization: o, node: "" }));
+    if (!nodes.some((n) => n.organization === o)) go("nodes");
   };
 
   // Asks the node in view to attest, and checks it here.
@@ -192,7 +208,7 @@ export default function App() {
       : verified.failure ? { text: "failed", tone: "unmet" }
       : checks.length ? { text: failing ? `${failing} of ${checks.length} fail` : `${checks.length}/${checks.length} hold`, tone: failing ? "unmet" : "met" }
       : undefined,
-    nodes: { text: `${members.length} node${members.length === 1 ? "" : "s"}${sealedHere ? " · locked" : ""}`, tone: sealedHere ? "unmet" : undefined },
+    nodes: { text: `${members.length} node${members.length === 1 ? "" : "s"}${locked ? " · locked" : ""}`, tone: locked ? "unmet" : undefined },
   };
 
   // Screens stay as they were left: each one opened is kept, and hidden
@@ -231,7 +247,7 @@ export default function App() {
         </label>
         <label className="pick">
           Node
-          <select value={node} onChange={(e) => setNode(e.target.value)} aria-label="Node">
+          <select value={node} onChange={(e) => setView({ organization, node: e.target.value })} aria-label="Node">
             {members.map((n) => <option key={n.name} value={n.name}>{short(n.name)}</option>)}
           </select>
         </label>
@@ -284,7 +300,7 @@ export default function App() {
             </nav>
           </div>
           {failed && <p className="error">{failed}</p>}
-          {keep("nodes", <Nodes key={organization} organization={organization} nodes={members} locked={sealedHere ? locked : null} onRefresh={refresh} />)}
+          {keep("nodes", <Nodes key={organization} organization={organization} nodes={members} locked={locked} onRefresh={refresh} />)}
           {node && keep("overview", <Overview key={node} node={node} name={short(node)} onOpen={go} />)}
           {node && keep("trust", <Trust key={node} node={node} verified={verified} onVerify={attest} />)}
           {node && keep("records", <Records key={node} node={node} open={screen === "records" ? selected : undefined} />)}

@@ -120,13 +120,6 @@ pub fn nodes() -> Vec<Node> {
         .collect()
 }
 
-/// What can't be seen now: each organization that's sealed and locked,
-/// and what unlocks it; `None` when none is.
-#[tauri::command]
-pub async fn locked() -> Result<Option<String>, String> {
-    apart(|| Ok(host::home::locked_note())).await
-}
-
 /// Every condition `node` holds now.
 #[tauri::command]
 pub async fn conditions(node: String) -> Result<Vec<Condition>, String> {
