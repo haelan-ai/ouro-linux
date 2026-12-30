@@ -142,7 +142,7 @@ export default function App() {
   };
   const showing = !!node && docked;
   // The sidebar folded away, as last left on this machine; while folded, hovering its button brings it out over the
-  // page until the pointer leaves it.
+  // page until the pointer goes right of it or leaves the window, so the way down from the button never closes it.
   const [folded, setFolded] = useState(() => localStorage.getItem("sidebar.folded") === "yes");
   const [peek, setPeek] = useState(false);
   const sidebar = useRef<HTMLElement>(null);
@@ -153,10 +153,21 @@ export default function App() {
     });
     setPeek(false);
   };
+  useEffect(() => {
+    if (!peek) return;
+    const page = document.documentElement;
+    const move = (e: MouseEvent) => { if (sidebar.current && e.clientX > sidebar.current.offsetWidth) setPeek(false); };
+    const leave = () => setPeek(false);
+    page.addEventListener("mousemove", move);
+    page.addEventListener("mouseleave", leave);
+    return () => {
+      page.removeEventListener("mousemove", move);
+      page.removeEventListener("mouseleave", leave);
+    };
+  }, [peek]);
   // The drill, offered once on this machine, the first time a node is in view.
   const [offer, setOffer] = useState(() => localStorage.getItem("practice.offered") !== "yes");
   const offered = () => { localStorage.setItem("practice.offered", "yes"); setOffer(false); };
-  const leave = (to: EventTarget | null) => { if (!(to instanceof Node && sidebar.current?.contains(to))) setPeek(false); };
   const [failed, setFailed] = useState<string | null>(null);
   const [verified, setVerified] = useState<Verified>({ checks: null, failure: null, asking: false });
 
@@ -235,7 +246,7 @@ export default function App() {
     <CoachOf>
       <header className="bar">
         <button type="button" className={`fold${folded ? "" : " on"}`} aria-label={folded ? "Show sidebar" : "Hide sidebar"} aria-expanded={!folded}
-          onClick={fold} onMouseEnter={() => folded && setPeek(true)} onMouseLeave={(e) => leave(e.relatedTarget)}>
+          onClick={fold} onMouseEnter={() => folded && setPeek(true)}>
           <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><rect x="1.5" y="2.5" width="15" height="13" rx="3" fill="none" stroke="currentColor" strokeWidth="1.5" /><line x1="6.5" y1="3" x2="6.5" y2="15" stroke="currentColor" strokeWidth="1.5" /></svg>
         </button>
         <div className="brand"><Mark />Ouro</div>
@@ -267,8 +278,7 @@ export default function App() {
         </button>}
       </header>
       <div className={showing ? "body docked" : "body"}>
-        <nav ref={sidebar} className={`nav${folded ? " folded" : ""}${peek ? " peek" : ""}`} aria-label="Screens" aria-hidden={folded && !peek}
-          onMouseLeave={() => setPeek(false)}>
+        <nav ref={sidebar} className={`nav${folded ? " folded" : ""}${peek ? " peek" : ""}`} aria-label="Screens" aria-hidden={folded && !peek}>
           {node && <div className="group top">{link("overview", "Overview")}</div>}
           {GROUPS.map((g) => (
             <div key={g.name} className="group">
